@@ -98,9 +98,9 @@ body { color: #ffffff; font-family: var(--ps-font); -webkit-font-smoothing: anti
 .ps-tabular { font-variant-numeric: tabular-nums; font-feature-settings: 'tnum' 1; }
 .ps-ping { animation: ps-ping 2.6s cubic-bezier(0,0,.2,1) infinite; }
 @keyframes ps-ping { 0% { transform: scale(1); opacity: .55 } 70% { transform: scale(2.7); opacity: 0 } 100% { opacity: 0 } }
-.ps-bloom { background: radial-gradient(circle at 30% 30%, rgba(194,244,255,.22), transparent 62%); animation: ps-bloom 26s ease-in-out infinite; filter: blur(44px); }
-.ps-bloom-2 { background: radial-gradient(circle at 60% 40%, rgba(198,192,255,.22), transparent 60%); animation: ps-bloom 34s ease-in-out infinite reverse; filter: blur(54px); }
-.ps-bloom-3 { background: radial-gradient(circle at 50% 50%, rgba(177,255,194,.14), transparent 62%); animation: ps-bloom 44s ease-in-out infinite; filter: blur(64px); }
+.ps-bloom { background: radial-gradient(circle at 30% 30%, rgba(194,244,255,.18), transparent 62%); animation: ps-bloom 26s ease-in-out infinite; filter: blur(16px); }
+.ps-bloom-2 { background: radial-gradient(circle at 60% 40%, rgba(198,192,255,.16), transparent 60%); animation: ps-bloom 34s ease-in-out infinite reverse; filter: blur(16px); }
+.ps-bloom-3 { background: radial-gradient(circle at 50% 50%, rgba(177,255,194,.1), transparent 62%); animation: ps-bloom 44s ease-in-out infinite; filter: blur(16px); }
 @keyframes ps-bloom { 0%,100% { transform: translate3d(0,0,0) scale(1) } 50% { transform: translate3d(6%,4%,0) scale(1.14) } }
 .ps-grid { background-image: linear-gradient(rgba(255,255,255,.035) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.035) 1px, transparent 1px); background-size: 64px 64px; mask-image: radial-gradient(120% 90% at 50% 8%, #000 28%, transparent 86%); -webkit-mask-image: radial-gradient(120% 90% at 50% 8%, #000 28%, transparent 86%); }
 .ps-sweep { background: linear-gradient(90deg, transparent, rgba(194,244,255,.07), rgba(198,192,255,.05), transparent); animation: ps-sweep 19s linear infinite; }
@@ -928,9 +928,21 @@ function UnverifiedSection({
 
 const REQUESTED_VENUE_COUNT = 18
 
+function ClockChip() {
+  const now = useNow(1000)
+  return (
+    <div className="hidden items-center gap-2 rounded-2xl border-2 border-white/[0.1] px-3 py-2 lg:flex">
+      <span className="ps-tabular text-[12px] font-black tracking-[0.1em]">{utcClock(now)}</span>
+      <span className="text-[12px] uppercase tracking-[0.16em] text-white/40">next funding in</span>
+      <span className="ps-tabular text-[12px] font-black" style={{ color: C.green }}>
+        {String(59 - now.getUTCMinutes()).padStart(2, '0')}:{String(59 - now.getUTCSeconds()).padStart(2, '0')}
+      </span>
+    </div>
+  )
+}
+
 export default function App() {
   useFonts()
-  const now = useNow(1000)
 
   const [kinds, setKinds] = useState<string[]>([])
   const [query, setQuery] = useState('')
@@ -1043,8 +1055,9 @@ export default function App() {
   const detailKey = useMemo(() => focusKey, [focusKey])
 
   const overview = useOverview()
-  const opportunities = useOpportunities(sweep)
-  const markets = useMarkets({ dexes: activeDexes, q: searchQuery, sort: marketSort, minVol: 0 })
+  const boardReady = Boolean(overview.data?.venues?.length)
+  const opportunities = useOpportunities({ ...sweep, enabled: boardReady })
+  const markets = useMarkets({ dexes: activeDexes, q: searchQuery, sort: marketSort, minVol: 0, enabled: boardReady })
   // the venue tab's own market list, so a venue with no setups still shows its
   // funding instead of an empty panel. Bound to the live payload (by dex), not
   // a side cache keyed on `scope` — that cache stayed empty forever whenever
@@ -1054,7 +1067,7 @@ export default function App() {
     q: '',
     sort: 'vol24h',
     minVol: 0,
-    enabled: Boolean(activeVenue && activeVenue !== 'all'),
+    enabled: boardReady && Boolean(activeVenue && activeVenue !== 'all'),
   })
   const venueMarkets = useMemo(() => {
     const dedicated = marketsForVenue(venueMarketsQuery.data, activeVenue)
@@ -1074,10 +1087,10 @@ export default function App() {
   const venueMarketsFailed = Boolean(
     activeVenue !== 'all' && !venueMarkets.length && venueMarketsQuery.isError && !venueMarketsQuery.isFetching
   )
-  const feed = useFeed()
+  const feed = useFeed(boardReady)
   const pins = usePins()
-  const liquidations = useLiquidations('BTC')
-  const crossVenue = useCrossVenue({ limit: 200 })
+  const liquidations = useLiquidations('BTC', boardReady)
+  const crossVenue = useCrossVenue({ limit: 200, enabled: boardReady })
   const asset = useAsset(detailKey)
   // when a search finds no setup, we still show the asset across venues rather
   // than an empty screen — "spacex" must always land somewhere useful
@@ -1819,7 +1832,9 @@ export default function App() {
     () => venues.find((v) => v.id === activeVenue) || null,
     [venues, activeVenue]
   )
-  const loadedVenues = venues.filter((v) => v.status === 'live' || v.status === 'partial').length
+  const loadedVenues = venues.filter(
+    (v) => v.status === 'live' || v.status === 'partial' || v.status === 'loading' || v.feedPending
+  ).length
   // "scanning" describes the venue roster, not any single request: it ends the
   // moment the roster has loaded, so the header never claims to be scanning a
   // finished board
@@ -1887,7 +1902,7 @@ export default function App() {
   }, [section])
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowTick(Date.now()), 1000)
+    const id = window.setInterval(() => setNowTick(Date.now()), 15_000)
     return () => window.clearInterval(id)
   }, [])
   // ONE age for the whole app: the moment the sweep behind the visible board
@@ -2009,13 +2024,7 @@ export default function App() {
               sub={boardLoading ? undefined : `updated ${sweepAt ? agoLabel(sweepAt, nowTick) : '—'}`}
               color={boardLoading ? 'rgba(255,255,255,0.5)' : snapshot.stale ? C.warn : '#ffd9a0'}
             />
-            <div className="hidden items-center gap-2 rounded-2xl border-2 border-white/[0.1] px-3 py-2 lg:flex">
-              <span className="ps-tabular text-[12px] font-black tracking-[0.1em]">{utcClock(now)}</span>
-              <span className="text-[12px] uppercase tracking-[0.16em] text-white/40">next funding in</span>
-              <span className="ps-tabular text-[12px] font-black" style={{ color: C.green }}>
-                {String(59 - now.getUTCMinutes()).padStart(2, '0')}:{String(59 - now.getUTCSeconds()).padStart(2, '0')}
-              </span>
-            </div>
+            <ClockChip />
           </div>
         </header>
 
@@ -2409,7 +2418,7 @@ export default function App() {
               focusedOpp={focusedOpp}
             />
           </div>
-        ) : activeVenueObj && activeVenueObj.status === 'no-feed' ? (
+        ) : activeVenueObj && activeVenueObj.status === 'no-feed' && !activeVenueObj.feedPending ? (
           <div className="mt-4 space-y-4">
             <VenueHeader venue={activeVenueObj} onBack={() => setActiveVenue('all')} />
             <NoFeedPanel

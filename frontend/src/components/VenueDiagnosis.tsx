@@ -41,8 +41,14 @@ function reasonChips(
   const hiddenByTrust = hidden?.count ?? Math.max(0, total - ranked)
   const hiddenByFilters = Math.max(0, ranked - visible)
 
-  // 0. the venue's own feed did not answer this sweep — say so, and say when it
-  // last did, instead of showing a zero that looks like an empty venue
+  // 0. still landing, or serving last-good while a refresh is in flight
+  if (venue?.status === 'loading' || (venue?.feedPending && !(venue?.listedMarkets > 0))) {
+    out.push({
+      text: `this venue is still answering — the tab fills the moment the feed lands`,
+      tone: 'info',
+    })
+    return out
+  }
   if (venue?.feedStale || venue?.feedPending) {
     out.push({
       text: venue?.lastGoodAt

@@ -66,9 +66,9 @@ const num = (v) => {
  * with a minimum gap keeps every venue answering.
  */
 /** how long a sweep waits for any single venue before moving on */
-const VENUE_WAIT_MS = 8000
+const VENUE_WAIT_MS = 6000
 /** venues we know are slow get a longer leash (their data arrives next sweep) */
-const SLOW_VENUE_WAIT_MS = { grvt: 22_000 }
+const SLOW_VENUE_WAIT_MS = { grvt: 10_000 }
 const HOST_GAP_MS = 110
 /** hosts that rate-limit by request weight need a wider gap */
 const HOST_GAP_OVERRIDE = { 'api.hyperliquid.xyz': 150 }
@@ -785,18 +785,23 @@ async function fetchArcus() {
 }
 
 async function fetchBulk() {
-  const info = await json('https://mainnet-api1.bulk.trade/api/v1/exchangeInfo', {}, 15000)
+  const info = await json('https://mainnet-api1.bulk.trade/api/v1/exchangeInfo', {}, 8000)
   const symbols = (Array.isArray(info) ? info : []).filter((s) => String(s?.status).toUpperCase() === 'TRADING')
-  const rows = await Promise.all(
-    symbols.map(async (s) => {
-      try {
-        const t = await json(`https://mainnet-api1.bulk.trade/api/v1/ticker/${encodeURIComponent(s.symbol)}`, {}, 10000)
-        return { s, t }
-      } catch {
-        return null
-      }
-    })
-  )
+  // ticker is per-symbol and the shared host queue is serial — 85 paced calls
+  // miss the sweep every time. Parallel unpaced reads land a live board in ~1s.
+  const rows = await mapLimit(symbols, 12, async (s) => {
+    try {
+      const res = await fetch(`https://mainnet-api1.bulk.trade/api/v1/ticker/${encodeURIComponent(s.symbol)}`, {
+        headers: { accept: 'application/json', 'user-agent': 'PerpSurf/1.0' },
+        signal: AbortSignal.timeout(6000),
+      })
+      if (!res.ok) return null
+      const t = await res.json()
+      return { s, t }
+    } catch {
+      return null
+    }
+  })
   const out = []
   for (const row of rows) {
     if (!row) continue
@@ -1275,7 +1280,7 @@ async function fetchTxflow() {
   const meta = await txflowMeta()
   const [ctxs, tickers] = await Promise.all([
     txflowCtxSnapshot().catch(() => null),
-    txflowTickers([...meta.keys()]),
+    txflowTickers([...meta.keys()], 0),
   ])
   if (!ctxs && !tickers) throw new Error('txflow: neither the WebSocket snapshot nor the ticker API answered')
   const out = []
@@ -1876,14 +1881,72 @@ async function venueFeed(id) {
   }
 }
 
+function feedMeta(r) {
+  return {
+    ok: !!(r && r.ok),
+    stale: !!(r && r.stale),
+    pending: !!(r && r.pending),
+    count: Array.isArray(r?.markets) ? r.markets.length : 0,
+    error: r?.error || null,
+    fetchedAt: r?.fetchedAt || null,
+    ms: r?.ms || null,
+  }
+}
+
+/** start every venue fetch without waiting — the first sweep then hits a warm cache */
+function prefetchAll() {
+  for (const id of Object.keys(FETCHERS)) venueFeed(id).catch(() => {})
+}
+
+/** restore last-good market lists so a restart paints every venue immediately */
+function seedLastGood(markets) {
+  if (!Array.isArray(markets) || !markets.length) return
+  const byDex = {}
+  for (const m of markets) {
+    const id = m && m.dex
+    if (!id || !FETCHERS[id]) continue
+    ;(byDex[id] ||= []).push(m)
+  }
+  for (const [id, list] of Object.entries(byDex)) {
+    if (!list.length || lastGood.has(id)) continue
+    const value = {
+      id,
+      ok: true,
+      markets: list,
+      count: list.length,
+      stale: true,
+      pending: true,
+      fetchedAt: Math.floor(Date.now() / 1000),
+      ms: 0,
+    }
+    lastGood.set(id, value)
+    store.set(`feed:${id}`, { at: Date.now() - 2000, value })
+  }
+}
+
+/** whatever this isolate already has, for a first-paint universe */
+function peekAllFeeds() {
+  const byVenue = {}
+  const markets = []
+  for (const id of Object.keys(FETCHERS)) {
+    const hit = store.get(`feed:${id}`)
+    const r = (hit && hit.value) || lastGood.get(id) || null
+    byVenue[id] = r
+      ? feedMeta(r)
+      : { ok: false, stale: false, pending: true, count: 0, error: 'still loading', fetchedAt: null, ms: null }
+    if (r && Array.isArray(r.markets) && r.markets.length) markets.push(...r.markets)
+  }
+  return { byVenue, markets, fetchedAt: Math.floor(Date.now() / 1000) }
+}
+
 async function allVenues(ids) {
   const list = ids || Object.keys(FETCHERS)
   const results = await Promise.all(list.map((id) => venueFeed(id)))
   const byVenue = {}
   const markets = []
   for (const r of results) {
-    byVenue[r.id] = { ok: r.ok, count: r.markets.length, error: r.error || null, fetchedAt: r.fetchedAt, ms: r.ms }
-    markets.push(...r.markets)
+    byVenue[r.id] = feedMeta(r)
+    if (Array.isArray(r.markets) && r.markets.length) markets.push(...r.markets)
   }
   return { byVenue, markets, fetchedAt: Math.floor(Date.now() / 1000) }
 }
@@ -1906,6 +1969,9 @@ function warmPerInstrument() {
 
 module.exports = {
   warmPerInstrument,
+  prefetchAll,
+  peekAllFeeds,
+  seedLastGood,
   bookKey,
   peekBook,
   allVenues,

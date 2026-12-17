@@ -11,70 +11,52 @@ type Particle = {
   a: number
 }
 
-/** Slow floating particle field — the "living" layer behind the terminal. */
+/** Slow floating particle field — kept light so the board stays smooth. */
 export function Ambient() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
 
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    const ctx = canvas.getContext('2d')
+    const ctx = canvas.getContext('2d', { alpha: true })
     if (!ctx) return
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
 
     let width = 0
     let height = 0
-    let dpr = 1
     let particles: Particle[] = []
     let raf = 0
     let t = 0
-
+    let last = 0
     const palette = [C.cyan, C.purple, C.green, 'rgba(255,255,255,0.7)']
 
     const build = () => {
-      dpr = Math.min(window.devicePixelRatio || 1, 2)
       width = canvas.clientWidth
       height = canvas.clientHeight
-      canvas.width = Math.floor(width * dpr)
-      canvas.height = Math.floor(height * dpr)
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      const count = Math.min(74, Math.max(30, Math.floor((width * height) / 26000)))
+      canvas.width = width
+      canvas.height = height
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      const count = Math.min(16, Math.max(8, Math.floor((width * height) / 120000)))
       particles = Array.from({ length: count }, () => ({
         x: Math.random() * width,
         y: Math.random() * height,
-        vx: (Math.random() - 0.5) * 0.14,
-        vy: -0.06 - Math.random() * 0.22,
-        r: 0.6 + Math.random() * 1.9,
+        vx: (Math.random() - 0.5) * 0.12,
+        vy: -0.05 - Math.random() * 0.16,
+        r: 0.7 + Math.random() * 1.4,
         hue: palette[Math.floor(Math.random() * palette.length)],
-        a: 0.1 + Math.random() * 0.5,
+        a: 0.12 + Math.random() * 0.32,
       }))
     }
 
-    const draw = () => {
+    const draw = (now: number) => {
+      raf = requestAnimationFrame(draw)
+      if (document.hidden) return
+      if (now - last < 48) return
+      last = now
       t += 1
       ctx.clearRect(0, 0, width, height)
-
-      // connecting filaments between near particles
-      for (let i = 0; i < particles.length; i++) {
-        const p = particles[i]
-        for (let j = i + 1; j < particles.length; j++) {
-          const q = particles[j]
-          const dx = p.x - q.x
-          const dy = p.y - q.y
-          const d2 = dx * dx + dy * dy
-          if (d2 < 22000) {
-            const alpha = (1 - d2 / 22000) * 0.07
-            ctx.strokeStyle = `rgba(194,244,255,${alpha})`
-            ctx.lineWidth = 1
-            ctx.beginPath()
-            ctx.moveTo(p.x, p.y)
-            ctx.lineTo(q.x, q.y)
-            ctx.stroke()
-          }
-        }
-      }
-
       for (const p of particles) {
-        p.x += p.vx + Math.sin((t + p.y) / 260) * 0.06
+        p.x += p.vx + Math.sin((t + p.y) / 260) * 0.05
         p.y += p.vy
         if (p.y < -12) {
           p.y = height + 12
@@ -82,20 +64,17 @@ export function Ambient() {
         }
         if (p.x < -12) p.x = width + 12
         if (p.x > width + 12) p.x = -12
-        const flicker = 0.75 + 0.25 * Math.sin((t + p.x) / 90)
         ctx.beginPath()
         ctx.fillStyle = p.hue
-        ctx.globalAlpha = p.a * flicker
+        ctx.globalAlpha = p.a
         ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2)
         ctx.fill()
         ctx.globalAlpha = 1
       }
-
-      raf = requestAnimationFrame(draw)
     }
 
     build()
-    draw()
+    raf = requestAnimationFrame(draw)
     const onResize = () => build()
     window.addEventListener('resize', onResize)
     return () => {
@@ -106,15 +85,10 @@ export function Ambient() {
 
   return (
     <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden" style={{ background: C.bg }}>
-      {/* slow gradient bloom */}
-      <div className="ps-bloom absolute -left-[20%] -top-[25%] h-[75vh] w-[75vw] rounded-full opacity-[0.5]" />
-      <div className="ps-bloom-2 absolute -right-[15%] top-[18%] h-[62vh] w-[62vw] rounded-full opacity-[0.4]" />
-      <div className="ps-bloom-3 absolute bottom-[-30%] left-[22%] h-[70vh] w-[70vw] rounded-full opacity-[0.32]" />
-      {/* grid */}
-      <div className="ps-grid absolute inset-0 opacity-[0.5]" />
-      {/* light sweeps */}
-      <div className="ps-sweep absolute inset-y-0 w-[38vw]" />
-      <div className="ps-sweep ps-sweep-late absolute inset-y-0 w-[22vw]" />
+      <div className="ps-bloom absolute -left-[12%] -top-[18%] h-[42vh] w-[42vw] rounded-full opacity-[0.35]" />
+      <div className="ps-bloom-2 absolute -right-[10%] top-[22%] h-[36vh] w-[36vw] rounded-full opacity-[0.28]" />
+      <div className="ps-grid absolute inset-0 opacity-[0.42]" />
+      <div className="ps-sweep absolute inset-y-0 w-[28vw]" />
       <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
       <div className="absolute inset-0" style={{ background: 'radial-gradient(120% 80% at 50% 0%, transparent 35%, rgba(0,0,0,0.72) 100%)' }} />
     </div>

@@ -32,8 +32,15 @@ export function useOverview() {
   return useQuery({
     queryKey: ['perp', 'overview'],
     queryFn: () => getJson<any>('perp/overview'),
-    refetchInterval: 30_000,
-    staleTime: 15_000,
+    refetchInterval: (query: any) => {
+      const d = query?.state?.data
+      if (d?.warming) return 2000
+      if ((d?.venues || []).some((v: any) => v.feedPending || v.status === 'loading')) return 3000
+      return 30_000
+    },
+    staleTime: 8_000,
+    retry: 4,
+    retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
     placeholderData: (prev: any) => prev,
   })
 }
@@ -66,7 +73,7 @@ export function useSetupLookup(key: string, enabled: boolean) {
   })
 }
 
-export function useOpportunities(filters: OppFilters) {
+export function useOpportunities(filters: OppFilters & { enabled?: boolean }) {
   const params = useMemo(
     () => ({
       kind: filters.kind.join(','),
@@ -93,6 +100,7 @@ export function useOpportunities(filters: OppFilters) {
     placeholderData: (prev: any) => prev,
     retry: 4,
     retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
+    enabled: filters.enabled !== false,
   })
 }
 
@@ -222,7 +230,7 @@ export function useMarkets(filters: { dexes: string[]; q: string; sort: string; 
   })
 }
 
-export function useFeed() {
+export function useFeed(enabled = true) {
   return useQuery({
     queryKey: ['perp', 'feed'],
     queryFn: () => getJson<any>('perp/feed', { limit: 40 }),
@@ -231,6 +239,7 @@ export function useFeed() {
     retry: 4,
     retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
     placeholderData: (prev: any) => prev,
+    enabled,
   })
 }
 
@@ -244,10 +253,11 @@ export function useAsset(key: string | null) {
   })
 }
 
-export function useLiquidations(symbol: string) {
+export function useLiquidations(symbol: string, enabled = true) {
   return useQuery({
     queryKey: ['perp', 'liquidations', symbol],
     queryFn: () => getJson<any>('perp/liquidations', { symbol }),
+    enabled,
     refetchInterval: (query: any) => (query?.state?.data?.warming ? 2500 : 60_000),
     staleTime: 30_000,
     retry: 4,
@@ -265,7 +275,7 @@ export function useTicks(dex: string | undefined, base: string | undefined) {
   })
 }
 
-export function useCrossVenue(params: { q?: string; minNet?: number; limit?: number } = {}) {
+export function useCrossVenue(params: { q?: string; minNet?: number; limit?: number; enabled?: boolean } = {}) {
   const search = useMemo(
     () => ({ q: params.q || undefined, minNet: params.minNet || undefined, limit: params.limit || 80 }),
     [params.q, params.minNet, params.limit]
@@ -278,6 +288,7 @@ export function useCrossVenue(params: { q?: string; minNet?: number; limit?: num
     retry: 4,
     retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
     placeholderData: (prev: any) => prev,
+    enabled: params.enabled !== false,
   })
 }
 

@@ -27,6 +27,7 @@ const MIN_VOL = 20000 // venue must clear this 24h volume to be tradable in a pa
 const store = new Map()
 const inflight = new Map()
 const placeholderLogged = new Set()
+let sqlDisabled = false
 
 async function cached(key, ttlMs, fn) {
   const hit = store.get(key)
@@ -80,6 +81,9 @@ function enqueue(fn) {
 
 async function sql(query, maxRows = 3000) {
   maxRows = Math.min(maxRows, 10000)
+  // hosted Studio SQL is retired (410). On Vercel a retry loop would add
+  // seconds to every first visit, so skip it and use live venue feeds only.
+  if (process.env.VERCEL || sqlDisabled) return []
   if (sqlInflight.has(query)) return sqlInflight.get(query)
   const promise = enqueue(async () => {
     let lastErr
@@ -117,6 +121,7 @@ async function sql(query, maxRows = 3000) {
         } else if (/preflight|503|504|timeout|fetch failed|upstream/i.test(msg)) {
           await sleep(backoff[Math.min(attempt, backoff.length - 1)])
         } else {
+          if (/410|endpoint_removed|retired/i.test(msg)) sqlDisabled = true
           // validation / marshaling errors are deterministic — retrying only
           // collides with the in-flight statement on the gateway
           break
@@ -944,8 +949,16 @@ function buildVenueRoster(markets, feedStatus, liquidationBoard, registry) {
     const hasFunding = !!(a && a.fields.funding > 0)
     // a venue serving its previous fetch (because the fresh one has not landed
     // yet) is partial, not live — the coverage strip must not claim freshness
-    // the numbers do not have
-    const status = !feed || !feed.ok ? 'no-feed' : feed.stale ? 'partial' : hasFunding ? 'live' : 'partial'
+    // the numbers do not have. A fetch that is still in flight is loading, not
+    // "no public feed" — that label is only for a venue that has nothing.
+    let status
+    if (a && a.markets > 0) {
+      status = feed && feed.ok && !feed.stale && hasFunding ? 'live' : 'partial'
+    } else if (feed && feed.pending) {
+      status = 'loading'
+    } else {
+      status = !feed || !feed.ok ? 'no-feed' : hasFunding ? 'live' : 'partial'
+    }
     return {
       id: v.id,
       name: v.name,
@@ -2971,9 +2984,19 @@ function decorateSnapshot(row) {
 }
 
 /** restore the persisted board at boot — the UI has something real to show */
+let restorePromise = null
 async function restoreBoard() {
-  if (lastGoodSnapshot || restoring) return
-  restoring = true
+  if (lastGoodSnapshot) return lastGoodSnapshot
+  if (restorePromise) return restorePromise
+  restorePromise = restoreBoardUncached()
+  try {
+    return await restorePromise
+  } finally {
+    restorePromise = null
+  }
+}
+
+async function restoreBoardUncached() {
   try {
     const { rows } = await dbQuery('SELECT scope, payload, built_at, generated_at FROM ps_board')
     const all = rows.find((r) => r.scope === 'all')
@@ -3073,6 +3096,7 @@ async function restoreBoard() {
       warming: false,
       boardViolations: restoredViolations,
     }
+    if (universe.markets.length) feeds.seedLastGood?.(universe.markets)
     console.log(
       `[perp] restored ${items.length} setups and ${universe.markets.length} markets from the previous sweep`
     )
@@ -3080,14 +3104,11 @@ async function restoreBoard() {
     if (!/relation|does not exist/i.test(err.message || '')) {
       console.warn(`[perp] could not restore the board: ${err.message}`)
     }
-  } finally {
-    restoring = false
   }
 }
 
 let lastPersistAt = 0
 let persistWarned = false
-let restoring = false
 
 async function sweepOnce() {
   if (sweeping) return
@@ -3164,6 +3185,7 @@ function startSweeper() {
   // GRVT answers one ticker request per instrument (~20s). Starting it the moment
   // the process is up means the first sweep finds it in the cache instead of
   // waiting for it — the venue that needs the longest gets the earliest start.
+  feeds.prefetchAll?.()
   feeds.venueFeed('grvt').catch(() => {})
   /**
    * TxFlow's 24h volume and Aster's open interest are one request per market, so
@@ -3185,6 +3207,7 @@ function startSweeper() {
  */
 async function getSnapshot(waitMs) {
   startSweeper()
+  if (!lastGoodSnapshot) await restoreBoard()
   if (lastGoodSnapshot) {
     // refresh in the background when the board is getting old
     const age = Date.now() - (lastGoodSnapshot.builtAt || 0)
@@ -3192,23 +3215,45 @@ async function getSnapshot(waitMs) {
     return lastGoodSnapshot
   }
   if (!sweeping) sweepOnce().catch(() => {})
-  // Local process stays warm so 3.5s is enough. Vercel freezes the isolate
-  // after the response, so the first request must wait for the sweep itself.
-  const wait = waitMs ?? (process.env.VERCEL ? 50_000 : 3500)
+  const leanNow = leanSnapshotFromFeeds()
+  if (leanNow && leanNow.universe.markets.length >= 8) return leanNow
+  // A restored board already returned. Cold isolates wait a beat for the
+  // fastest venues, then paint loading tabs — never a 50s blank screen.
+  const wait = waitMs ?? (process.env.VERCEL ? 1200 : 400)
   const deadline = Date.now() + wait
   while (Date.now() < deadline) {
-    await sleep(150)
+    await sleep(80)
     if (lastGoodSnapshot) return lastGoodSnapshot
+    const lean = leanSnapshotFromFeeds()
+    if (lean && lean.universe.markets.length >= 8) return lean
   }
+  return leanSnapshotFromFeeds()
+}
+
+function leanSnapshotFromFeeds() {
+  const peeked =
+    typeof feeds.peekAllFeeds === 'function'
+      ? feeds.peekAllFeeds()
+      : { byVenue: {}, markets: [], fetchedAt: Math.floor(Date.now() / 1000) }
+  const markets = peeked.markets || []
+  const byVenue = peeked.byVenue || {}
   return {
     items: [],
     opportunities: [],
-    universe: { markets: [], byBase: {}, multiDexBases: [], venues: [], feedStatus: {} },
-    generatedAt: Math.floor(Date.now() / 1000),
-    builtAt: 0,
+    universe: {
+      markets,
+      byBase: {},
+      multiDexBases: [],
+      venues: buildVenueRoster(markets, byVenue, null, {}),
+      feedStatus: byVenue,
+      snapshotAt: peeked.fetchedAt,
+      totals: { markets: markets.length, at: Date.now() },
+    },
+    generatedAt: peeked.fetchedAt || Math.floor(Date.now() / 1000),
+    builtAt: Date.now(),
     stale: true,
     warming: true,
-    lastError: lastSweepError || 'first sweep still in progress',
+    lastError: lastSweepError || 'first sweep still pairing',
   }
 }
 

@@ -8,7 +8,7 @@ export type Venue = {
   id: string
   name: string
   handle?: string | null
-  status: 'live' | 'partial' | 'limited' | 'no-feed'
+  status: 'live' | 'partial' | 'limited' | 'no-feed' | 'loading'
   group?: string
   chain?: string | null
   blurb?: string | null
@@ -35,6 +35,8 @@ export type Venue = {
   bookVenue?: boolean
   feedError?: string | null
   feedMs?: number | null
+  feedPending?: boolean
+  feedStale?: boolean
 }
 
 /**
@@ -50,6 +52,7 @@ export const STATUS_META: Record<
   partial: { label: 'Partial feed', color: C.warn, short: 'no funding', icon: Satellite },
   limited: { label: 'Limited data', color: C.warn, short: 'liquidations only', icon: Satellite },
   'no-feed': { label: 'No live feed', color: 'rgba(255,255,255,0.34)', short: 'awaiting feed', icon: Lock },
+  loading: { label: 'Loading feed', color: C.cyan, short: 'loading', icon: Radio },
 }
 
 export function venueTone(status: string) {
@@ -67,7 +70,7 @@ export function DexTabs({
   active: string
   onChange: (id: string) => void
 }) {
-  const live = venues.filter((v) => v.status !== 'no-feed')
+  const live = venues.filter((v) => v.status === 'live' || v.status === 'partial')
   return (
     <div
       className="sticky top-0 z-40 -mx-4 mb-1 border-b px-4 backdrop-blur-xl"
@@ -101,7 +104,9 @@ export function DexTabs({
                 ? v.listedMarkets
                   ? `${v.listedMarkets} mkts`
                   : '…'
-                : STATUS_META[v.status]?.short
+                : v.status === 'loading' || v.feedPending
+                  ? 'loading'
+                  : STATUS_META[v.status]?.short
             }
             color={venueTone(v.status)}
             status={v.status}
@@ -139,7 +144,7 @@ function Tab({
   venueId?: string
 }) {
   const muted = status === 'no-feed'
-  const dot = status === 'live' ? C.pos : muted ? 'rgba(255,255,255,0.32)' : C.warn
+  const dot = status === 'live' ? C.pos : status === 'loading' ? C.cyan : muted ? 'rgba(255,255,255,0.32)' : C.warn
   return (
     <button
       type="button"
@@ -215,7 +220,8 @@ export function CoverageStrip({
   const [open, setOpen] = useState(false)
   const live = venues.filter((v) => v.status === 'live')
   const partial = venues.filter((v) => v.status === 'partial' || v.status === 'limited')
-  const none = venues.filter((v) => v.status === 'no-feed')
+  const loading = venues.filter((v) => v.status === 'loading' || v.feedPending)
+  const none = venues.filter((v) => v.status === 'no-feed' && !v.feedPending)
   return (
     <Panel padding="px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -229,10 +235,18 @@ export function CoverageStrip({
             <Satellite size={9} className="mr-1 inline" />
             {partial.length} partial feed
           </Chip>
-          <Chip size="sm" onClick={() => setOpen((v) => !v)}>
-            <Lock size={9} className="mr-1 inline" />
-            {none.length} awaiting feed
-          </Chip>
+          {loading.length ? (
+            <Chip size="sm" active color={C.cyan} onClick={() => setOpen((v) => !v)}>
+              <Radio size={9} className="mr-1 inline" />
+              {loading.length} loading
+            </Chip>
+          ) : null}
+          {none.length ? (
+            <Chip size="sm" onClick={() => setOpen((v) => !v)}>
+              <Lock size={9} className="mr-1 inline" />
+              {none.length} awaiting feed
+            </Chip>
+          ) : null}
         </div>
         <button
           type="button"
