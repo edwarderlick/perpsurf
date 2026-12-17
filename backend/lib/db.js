@@ -5,14 +5,25 @@
  */
 const fs = require('node:fs')
 const path = require('node:path')
-const { DatabaseSync } = require('node:sqlite')
+
+let DatabaseSync = null
+try {
+  ;({ DatabaseSync } = require('node:sqlite'))
+} catch (err) {
+  console.warn('[perp] node:sqlite not in this runtime — tape disabled', err.message)
+}
 
 const DATA_DIR = path.join(__dirname, '..', 'data')
 const DB_PATH = process.env.PERPSURF_SQLITE || path.join(DATA_DIR, 'perpsurf.sqlite')
 
-fs.mkdirSync(DATA_DIR, { recursive: true })
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true })
+} catch {
+  /* /tmp is used on Vercel; local data dir may already exist */
+}
 
 function openDb(retries = 8) {
+  if (!DatabaseSync) return null
   let last
   for (let i = 0; i < retries; i++) {
     try {
@@ -26,16 +37,20 @@ function openDb(retries = 8) {
       return instance
     } catch (err) {
       last = err
-      if (!/locked/i.test(err.message) || i === retries - 1) throw err
+      if (!/locked/i.test(err.message) || i === retries - 1) {
+        console.warn('[perp] sqlite open failed — tape disabled', err.message)
+        return null
+      }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200 * (i + 1))
     }
   }
-  throw last
+  console.warn('[perp] sqlite open failed — tape disabled', last && last.message)
+  return null
 }
 
 const db = openDb()
 
-db.exec(`
+if (db) db.exec(`
   CREATE TABLE IF NOT EXISTS ps_pins (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -148,6 +163,7 @@ function bindable(v) {
 }
 
 function dbQuery(sql, params) {
+  if (!db) return Promise.resolve({ rows: [], rowCount: 0, fields: [] })
   const rewritten = pgToSqlite(sql)
   const { sql: sqliteSql, values } = expandParams(rewritten, params)
   const bound = values.map(bindable)
@@ -171,6 +187,10 @@ let logged = false
 function logReady() {
   if (logged) return
   logged = true
+  if (!db) {
+    console.warn('[perp] sqlite unavailable — board still live, tape off')
+    return
+  }
   console.log(`[perp] local sqlite ready at ${DB_PATH}`)
 }
 logReady()

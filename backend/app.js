@@ -9,8 +9,13 @@ if (process.env.VERCEL && !process.env.PERPSURF_SQLITE) {
   process.env.PERPSURF_SQLITE = '/tmp/perpsurf.sqlite'
 }
 
+const path = require('node:path')
 const { createServer } = require('@surf-ai/sdk/server')
-const { app } = createServer()
+const { app } = createServer({
+  // Vercel Services cwd is the repo root; pin to this folder or /api/perp never mounts
+  routesDir: path.join(__dirname, 'routes'),
+  cronDir: __dirname,
+})
 
 /**
  * Studio hosted SQL is retired (410). The SDK still blocks every /api route
