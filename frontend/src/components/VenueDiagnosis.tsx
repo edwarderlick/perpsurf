@@ -408,11 +408,13 @@ export function VenueFundingPanel({
   venue,
   markets,
   loading,
+  failed,
   facts,
 }: {
   venue: any
   markets: any[]
   loading: boolean
+  failed?: boolean
   facts?: VenueFundingFacts
 }) {
   const [showAll, setShowAll] = useState(false)
@@ -442,9 +444,13 @@ export function VenueFundingPanel({
     <Panel padding="p-5">
       <SectionTitle
         label={`${venue?.name || 'venue'} · markets & funding`}
-        hint={`${rows.length} markets · ${withFunding} with funding${noFunding ? ` · ${noFunding} without` : ''}${
-          defaultCount ? ` · ${defaultCount} on a default rate` : ''
-        }`}
+        hint={
+          loading && !rows.length && venue?.marketsTotal
+            ? `loading ${venue.marketsTotal} markets`
+            : `${rows.length} markets · ${withFunding} with funding${noFunding ? ` · ${noFunding} without` : ''}${
+                defaultCount ? ` · ${defaultCount} on a default rate` : ''
+              }`
+        }
         accent={C.cyan}
         right={
           <div className="flex items-center gap-1.5">
@@ -498,6 +504,11 @@ export function VenueFundingPanel({
             ))}
           </div>
         </div>
+      ) : failed && !rows.length ? (
+        <p className="mt-3 text-[12px] text-white/50">
+          The live market list for {venue?.name || 'this venue'} did not load. It will retry on the next sweep —
+          nothing here is filled in.
+        </p>
       ) : !rows.length ? (
         <p className="mt-3 text-[12px] text-white/50">This venue reports no listed markets in the current sweep.</p>
       ) : (

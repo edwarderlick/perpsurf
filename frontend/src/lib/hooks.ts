@@ -131,6 +131,41 @@ export function useAssetSearch(query: string) {
   })
 }
 
+/** feed keys the URL and the API both accept (Hyperliquid is `main`, Entropy is `io`) */
+const DEX_ALIASES: Record<string, string> = {
+  entropy: 'io',
+  hyperliquid: 'main',
+  'trade.xyz': 'tradexyz',
+  tradexyz: 'tradexyz',
+  qfex: 'qfx',
+  qfx: 'qfx',
+}
+
+export function canonicalDex(id: string): string {
+  const raw = String(id || '').trim().toLowerCase()
+  return DEX_ALIASES[raw] || raw
+}
+
+/**
+ * Live `/perp/markets` rows for one venue tab. Filters by the payload's own
+ * `dex` field (and `scope` when that is all we have) so a cache-key mismatch
+ * cannot hide a real list behind an infinite skeleton.
+ */
+export function marketsForVenue(data: any, venueId: string | null | undefined): any[] {
+  if (!data || !venueId || venueId === 'all') return []
+  const items = Array.isArray(data.items) ? data.items : []
+  if (!items.length) return []
+  const want = canonicalDex(venueId)
+  const matched = items.filter((m: any) => canonicalDex(String(m?.dex || '')) === want)
+  if (matched.length) return matched
+  const scopeIds = String(data.scope || '')
+    .split(',')
+    .map((s) => canonicalDex(s.trim()))
+    .filter((s) => s && s !== 'all')
+  if (scopeIds.length === 1 && scopeIds[0] === want) return items
+  return []
+}
+
 export function useMarkets(filters: { dexes: string[]; q: string; sort: string; minVol: number; enabled?: boolean }) {
   const params = useMemo(
     () => ({
@@ -145,8 +180,10 @@ export function useMarkets(filters: { dexes: string[]; q: string; sort: string; 
   return useQuery({
     queryKey: ['perp', 'markets', params],
     queryFn: () => getJson<any>('perp/markets', params as any),
-    refetchInterval: 45_000,
+    refetchInterval: (query: any) => (query?.state?.data?.warming ? 2500 : 45_000),
     staleTime: 20_000,
+    retry: 4,
+    retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
     placeholderData: (prev: any) => prev,
     // a venue tab that is not open has nothing to fetch
     enabled: filters.enabled !== false,

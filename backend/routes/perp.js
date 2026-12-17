@@ -541,7 +541,7 @@ router.get('/markets', async (req, res) => {
     const minVol = Number(req.query.minVol) || 0
     // the venue's full market list — the same rows the venue card counts. Rows
     // with no funding feed are kept and labelled, never silently dropped.
-    let list = snap.universe.markets.slice()
+    let list = Array.isArray(snap.universe?.markets) ? snap.universe.markets.slice() : []
     if (minVol > 0) list = list.filter((m) => m.vol24h === null || m.vol24h >= minVol)
     if (req.query.tradable === '1') list = list.filter((m) => m.tradable)
     if (dexes.length) list = list.filter((m) => dexes.includes(m.dex))

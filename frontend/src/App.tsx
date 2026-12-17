@@ -60,6 +60,8 @@ import {
   useCrossVenue,
   useFeed,
   useLiquidations,
+  canonicalDex,
+  marketsForVenue,
   useMarkets,
   useNow,
   useDebounced,
@@ -1044,33 +1046,34 @@ export default function App() {
   const opportunities = useOpportunities(sweep)
   const markets = useMarkets({ dexes: activeDexes, q: searchQuery, sort: marketSort, minVol: 0 })
   // the venue tab's own market list, so a venue with no setups still shows its
-  // funding instead of an empty panel
+  // funding instead of an empty panel. Bound to the live payload (by dex), not
+  // a side cache keyed on `scope` — that cache stayed empty forever whenever
+  // the key and the tab id disagreed, which painted an infinite skeleton.
   const venueMarketsQuery = useMarkets({
-    dexes: activeVenue ? [activeVenue] : [],
+    dexes: activeVenue && activeVenue !== 'all' ? [activeVenue] : [],
     q: '',
     sort: 'vol24h',
     minVol: 0,
-    enabled: !!activeVenue,
+    enabled: Boolean(activeVenue && activeVenue !== 'all'),
   })
-  const [marketsByVenue, setMarketsByVenue] = useState<Record<string, any[]>>({})
-  useEffect(() => {
-    const data = venueMarketsQuery.data
-    if (!data) return
-    // the payload declares the venue it describes; while a tab switch is in
-    // flight the query still holds the previous venue's payload, and that must
-    // never be rendered under the new venue's header
-    const scope = String(data.scope || '')
-    if (!scope || scope === 'all') return
-    const items = data.items || []
-    if (!items.length) return
-    setMarketsByVenue((prev) => (prev[scope] === items ? prev : { ...prev, [scope]: items }))
-  }, [venueMarketsQuery.data])
-  const venueMarkets = useMemo(
-    () => (activeVenue && activeVenue !== 'all' ? marketsByVenue[activeVenue] || [] : []),
-    [activeVenue, marketsByVenue]
+  const venueMarkets = useMemo(() => {
+    const dedicated = marketsForVenue(venueMarketsQuery.data, activeVenue)
+    if (dedicated.length) return dedicated
+    return marketsForVenue(markets.data, activeVenue)
+  }, [activeVenue, venueMarketsQuery.data, markets.data])
+  /** true only while this venue's live list is in flight and we have no rows yet */
+  const venueMarketsPending = Boolean(
+    activeVenue !== 'all' &&
+      !venueMarkets.length &&
+      !venueMarketsQuery.isError &&
+      (venueMarketsQuery.isPending ||
+        venueMarketsQuery.isFetching ||
+        venueMarketsQuery.data?.warming ||
+        (markets.isFetching && !markets.data?.items?.length))
   )
-  /** true while the open venue's own markets have never been loaded */
-  const venueMarketsPending = Boolean(activeVenue !== 'all' && !venueMarkets.length)
+  const venueMarketsFailed = Boolean(
+    activeVenue !== 'all' && !venueMarkets.length && venueMarketsQuery.isError && !venueMarketsQuery.isFetching
+  )
   const feed = useFeed()
   const pins = usePins()
   const liquidations = useLiquidations('BTC')
@@ -1124,9 +1127,22 @@ export default function App() {
       setFundingByScope((prev) => (prev[scope] === withFunding ? prev : { ...prev, [scope]: withFunding }))
     }
   }, [markets.data, scopeKey])
-  const marketsItems = marketsByScope[scopeKey] || []
+  const marketsItems = useMemo(() => {
+    const data = markets.data
+    const items = Array.isArray(data?.items) ? data.items : []
+    if (items.length) {
+      const dataScope = String(data.scope || scopeKey)
+      if (dataScope === scopeKey || (dataScope === 'all' && scopeKey === 'all')) return items
+      if (scopeKey !== 'all') {
+        const want = canonicalDex(scopeKey)
+        const matched = items.filter((m: any) => canonicalDex(m.dex) === want)
+        if (matched.length) return matched
+      }
+    }
+    return marketsByScope[scopeKey] || []
+  }, [markets.data, scopeKey, marketsByScope])
   // fall back to the rows we hold if the payload did not carry the breakdown
-  const fundingCovered = fundingByScope[scopeKey] ?? marketsItems.filter((m) => m.funding8h !== null && m.funding8h !== undefined).length
+  const fundingCovered = fundingByScope[scopeKey] ?? marketsItems.filter((m: any) => m.funding8h !== null && m.funding8h !== undefined).length
   /** the venue's funded-market count, kept steady while a switch is in flight */
   const fundingSteady = useSteadyCount(fundingByScope[scopeKey])
   const fundingCount = fundingSteady.count ?? fundingCovered
@@ -2561,11 +2577,12 @@ export default function App() {
               ) : null}
 
               {/* the venue's own markets, below the board, whenever a venue tab is open */}
-              {activeVenueObj && section === 'overview' && (view.length || venueMarkets.length) ? (
+              {activeVenueObj && section === 'overview' ? (
                 <VenueFundingPanel
                   venue={activeVenueObj}
                   markets={venueMarkets}
                   loading={venueMarketsPending}
+                  failed={venueMarketsFailed}
                   facts={activeVenueObj.funding}
                 />
               ) : null}
@@ -2989,7 +3006,7 @@ export default function App() {
                             onSelect={openOpportunity}
                             caution={venueCaution}
                             markets={venueMarkets}
-                            marketsLoading={venueMarketsQuery.isLoading}
+                            marketsLoading={venueMarketsPending}
                           />
                         ) : (
                           <EmptyBoard
