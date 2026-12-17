@@ -3172,7 +3172,9 @@ function startSweeper() {
    * board showing "volume n/a" for half a minute after every restart.
    */
   feeds.warmPerInstrument?.()
-  setTimeout(tick, 300) // first sweep right after boot
+  // Vercel Functions freeze after the response. The first tick must start
+  // inside this isolate immediately so getSnapshot can wait on it.
+  tick()
   setInterval(tick, 22 * 1000)
   console.log('[perp] background sweeper started')
 }
@@ -3181,7 +3183,7 @@ function startSweeper() {
  * Read the current snapshot. Never waits for a cold build for more than
  * `waitMs` — a warming payload is better than a timeout.
  */
-async function getSnapshot(waitMs = 3500) {
+async function getSnapshot(waitMs) {
   startSweeper()
   if (lastGoodSnapshot) {
     // refresh in the background when the board is getting old
@@ -3189,8 +3191,11 @@ async function getSnapshot(waitMs = 3500) {
     if (age > 22 * 1000 && !sweeping) sweepOnce().catch(() => {})
     return lastGoodSnapshot
   }
-  // nothing built yet: give the in-flight build a moment, then answer anyway
-  const deadline = Date.now() + waitMs
+  if (!sweeping) sweepOnce().catch(() => {})
+  // Local process stays warm so 3.5s is enough. Vercel freezes the isolate
+  // after the response, so the first request must wait for the sweep itself.
+  const wait = waitMs ?? (process.env.VERCEL ? 50_000 : 3500)
+  const deadline = Date.now() + wait
   while (Date.now() < deadline) {
     await sleep(150)
     if (lastGoodSnapshot) return lastGoodSnapshot
@@ -3208,7 +3213,7 @@ async function getSnapshot(waitMs = 3500) {
 }
 
 /** the snapshot plus the freshness metadata every route reports */
-async function getSnapshotWithMeta(waitMs = 3500) {
+async function getSnapshotWithMeta(waitMs) {
   const snap = await getSnapshot(waitMs)
   return { snap, meta: snapshotMeta(snap) }
 }
