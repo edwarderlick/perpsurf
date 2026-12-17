@@ -15,6 +15,31 @@ const { dataApi } = require('@surf-ai/sdk/server')
 const { dbQuery } = require('./db')
 const { recordSweep } = require('./tape')
 const feeds = require('./feeds')
+const kvStore = require('./kvStore')
+
+let vercelWaitUntil = null
+try {
+  ;({ waitUntil: vercelWaitUntil } = require('@vercel/functions'))
+} catch {
+  /* @vercel/functions is only active on Vercel */
+}
+
+/**
+ * Keep a background promise alive after an HTTP response on Vercel Functions
+ * so in-flight venue fetches and KV writes never freeze mid-flight.
+ */
+function runInBackground(promise) {
+  if (!promise || typeof promise.then !== 'function') return promise
+  const safe = promise.catch(() => {})
+  if (process.env.VERCEL && typeof vercelWaitUntil === 'function') {
+    try {
+      vercelWaitUntil(safe)
+    } catch {
+      /* outside an active Vercel request context (e.g. module boot) */
+    }
+  }
+  return safe
+}
 
 const DAY = 86400
 const HOUR = 3600
@@ -2782,7 +2807,10 @@ function stdev(values) {
 let lastGoodSnapshot = null
 let sweeperStarted = false
 let sweeping = false
+let activeSweepPromise = null
 let lastSweepError = null
+let restoredVenueCount = 0
+let lastKvWrite = null
 
 function snapshotMeta(snap, extra = {}) {
   if (!snap) {
@@ -2808,11 +2836,27 @@ function snapshotMeta(snap, extra = {}) {
  * per scope; the payload is the opportunity array only (the universe is
  * re-derived from live feeds every sweep).
  */
-async function persistBoard(snap) {
+function countPopulatedVenues(snap) {
+  const venues = snap?.universe?.venues
+  if (!Array.isArray(venues)) return 0
+  return venues.filter((v) => (v?.listedMarkets || v?.marketsTotal || 0) > 0).length
+}
+
+async function persistBoard(snap, opts = {}) {
   try {
     const rows = Array.isArray(snap?.opportunities) ? snap.opportunities : []
-    if (!rows.length) return
-    if (Date.now() - lastPersistAt < 60_000) return
+    if (!rows.length) return { ok: false, skipped: true }
+    const minGap = process.env.VERCEL ? 20_000 : 60_000
+    if (!opts.force && lastPersistAt > 0 && Date.now() - lastPersistAt < minGap) {
+      return { ok: false, skipped: true }
+    }
+    const populated = countPopulatedVenues(snap)
+    if (!opts.force && restoredVenueCount >= 14 && populated < Math.floor(restoredVenueCount * 0.65)) {
+      console.warn(
+        `[perp] skipped persisting degraded sweep (${populated} populated venues vs ${restoredVenueCount} previously)`
+      )
+      return { ok: false, skipped: true, reason: 'degraded_sweep' }
+    }
     lastPersistAt = Date.now()
     // Two rows: the setups, and the market universe behind them. Restoring only
     // the setups left /markets and /overview empty for the first half minute
@@ -2843,17 +2887,7 @@ async function persistBoard(snap) {
         for (const k of KEEP) if (m[k] !== undefined) out[k] = m[k]
         return out
       })
-      // The API gateway rejects a body over 1MB, so the restored universe is the
-      // top 40 markets per venue by volume — enough for the matrix, the venue
-      // tables and the roster to paint instantly. The live sweep replaces it
-      // within seconds; this is a first-paint convenience, not the source.
-      // the whole universe, not a sample: a venue's market count has to survive a
-      // restart, or the venue card and its table disagree the moment the process
-      // comes back. Chunking keeps every request under the gateway's 1MB limit.
       const bounded = slim.slice(0, 4000)
-      // The gateway rejects any body over 1MB, so the universe is written in
-      // chunks: every chunk carries its own markets, and the restore stitches
-      // them back together. A venue's market count must survive a restart.
       const CHUNK = 500
       for (let i = 0; i * CHUNK < bounded.length || i === 0; i++) {
         const slice = bounded.slice(i * CHUNK, (i + 1) * CHUNK)
@@ -2870,14 +2904,12 @@ async function persistBoard(snap) {
         if ((i + 1) * CHUNK >= bounded.length) break
       }
     }
-    /**
-     * The liquidation tape goes with the board. It is a snapshot of real prints,
-     * and a restart used to leave the panel with nothing to show while the venue
-     * feeds were still answering — which looks identical to "no liquidations".
-     */
     for (const [symbol, tape] of liqLastGood) {
       payloads.push([`__liq:${symbol}`, tape])
     }
+    const builtAt = snap.builtAt || Date.now()
+    const generatedAt = snap.generatedAt || 0
+    const kvRows = []
     for (const [scope, payload] of payloads) {
       const text = JSON.stringify(payload)
       if (text.length > 900_000) {
@@ -2887,18 +2919,27 @@ async function persistBoard(snap) {
         }
         continue
       }
+      kvRows.push({ scope, payload: text, built_at: builtAt, generated_at: generatedAt })
       await dbQuery(
         `INSERT INTO ps_board (scope, payload, built_at, generated_at, updated_at)
          VALUES ($1, $2, $3, $4, now())
          ON CONFLICT (scope) DO UPDATE SET payload = $2, built_at = $3, generated_at = $4, updated_at = now()`,
-        [scope, text, snap.builtAt || Date.now(), snap.generatedAt || 0]
+        [scope, text, builtAt, generatedAt]
       )
     }
+    if (populated > restoredVenueCount) restoredVenueCount = populated
+    let kv = { ok: false, skipped: true }
+    if (kvStore.isConfigured() && kvRows.length) {
+      kv = await kvStore.writeBoardRows(kvRows)
+      if (kv.ok) lastKvWrite = Date.now()
+    }
+    return { ok: true, kv }
   } catch (err) {
     if (!persistWarned) {
       persistWarned = true
       console.warn(`[perp] could not persist the board: ${err.message}`)
     }
+    return { ok: false, error: err.message }
   }
 }
 
@@ -2998,7 +3039,26 @@ async function restoreBoard() {
 
 async function restoreBoardUncached() {
   try {
-    const { rows } = await dbQuery('SELECT scope, payload, built_at, generated_at FROM ps_board')
+    let { rows } = await dbQuery('SELECT scope, payload, built_at, generated_at FROM ps_board')
+    let restoredSource = 'sqlite'
+    if (!rows.find((r) => r.scope === 'all') && kvStore.isConfigured()) {
+      const kv = await kvStore.readBoardRows()
+      if (kv && Array.isArray(kv.rows) && kv.rows.length) {
+        rows = kv.rows
+        restoredSource = 'kv'
+        // mirror into local /tmp sqlite after this turn so cold responses stay sub-100ms
+        setImmediate(() => {
+          for (const r of rows) {
+            dbQuery(
+              `INSERT INTO ps_board (scope, payload, built_at, generated_at, updated_at)
+               VALUES ($1, $2, $3, $4, now())
+               ON CONFLICT (scope) DO UPDATE SET payload = $2, built_at = $3, generated_at = $4, updated_at = now()`,
+              [r.scope, r.payload, Number(r.built_at) || Date.now(), Number(r.generated_at) || 0]
+            ).catch(() => {})
+          }
+        })
+      }
+    }
     const all = rows.find((r) => r.scope === 'all')
     if (!all) return
     const items = JSON.parse(all.payload)
@@ -3060,29 +3120,36 @@ async function restoreBoardUncached() {
           if (part?.snapshotAt) parsed.snapshotAt = part.snapshotAt
         }
         if (Array.isArray(parsed?.markets) && parsed.markets.length) {
-          const byBase = new Map()
+          const byBase = {}
           for (const m of parsed.markets) {
-            if (!byBase.has(m.base)) byBase.set(m.base, [])
-            byBase.get(m.base).push(m)
+            if (!byBase[m.base]) byBase[m.base] = []
+            byBase[m.base].push(m)
+          }
+          const tradable = parsed.markets.filter((m) => m.tradable || m.hasPrice)
+          const totals = {
+            markets: tradable.length,
+            oiUsd: tradable.reduce((a, m) => a + (m.oiUsd || 0), 0),
+            vol24h: tradable.reduce((a, m) => a + (m.vol24h || 0), 0),
+            pairBases: Object.keys(byBase).filter((b) => byBase[b].filter((m) => m.tradable).length > 1).length,
+            avgFundingApr: tradable.length
+              ? tradable.reduce((a, m) => a + (Number(m.fundingApr) || 0), 0) / tradable.length
+              : 0,
+            at: parsed.snapshotAt || Math.floor((Number(all.built_at) || Date.now()) / 1000),
           }
           universe = {
             markets: parsed.markets,
             byBase,
-            multiDexBases: [...byBase.entries()].filter(([, l]) => l.length > 1).map(([b]) => b),
+            multiDexBases: Object.keys(byBase).filter((b) => byBase[b].length > 1),
             venues: parsed.venues || [],
             feedStatus: parsed.feedStatus || {},
-            snapshotAt: parsed.snapshotAt || Number(all.built_at) || Date.now(),
+            snapshotAt: parsed.snapshotAt || Math.floor((Number(all.built_at) || Date.now()) / 1000),
+            totals,
           }
         }
       } catch {
         /* a universe we cannot read is no worse than not having persisted one */
       }
     }
-    /**
-     * The board we restore was written by an older sweep — and possibly by an
-     * older set of ranking rules. Re-run the gate on it before it goes on screen,
-     * so a restart can never show a row the current rules refuse.
-     */
     const restoredViolations = checkBoard(items)
     lastGoodSnapshot = {
       items,
@@ -3096,9 +3163,10 @@ async function restoreBoardUncached() {
       warming: false,
       boardViolations: restoredViolations,
     }
+    restoredVenueCount = countPopulatedVenues(lastGoodSnapshot)
     if (universe.markets.length) feeds.seedLastGood?.(universe.markets)
     console.log(
-      `[perp] restored ${items.length} setups and ${universe.markets.length} markets from the previous sweep`
+      `[perp] restored ${items.length} setups and ${universe.markets.length} markets (${restoredVenueCount} venues) from ${restoredSource}`
     )
   } catch (err) {
     if (!/relation|does not exist/i.test(err.message || '')) {
@@ -3110,44 +3178,60 @@ async function restoreBoardUncached() {
 let lastPersistAt = 0
 let persistWarned = false
 
-async function sweepOnce() {
-  if (sweeping) return
+async function sweepOnce(opts = {}) {
+  if (sweeping && activeSweepPromise) return activeSweepPromise
   sweeping = true
   const started = Date.now()
-  try {
-    const snap = await computeOpportunities()
-    const rows = Array.isArray(snap?.opportunities) ? snap.opportunities : Array.isArray(snap?.items) ? snap.items : null
-    if (rows) {
-      if (rows.length) {
-        lastGoodSnapshot = { ...snap, builtAt: Date.now(), stale: false, lastError: null }
-        lastSweepError = null
-        // one after the other: both write several rows, and the SQL gateway
-        // closes requests that arrive in a burst (499)
-        persistBoard(lastGoodSnapshot)
-          .then(() => persistSnapshots(lastGoodSnapshot))
-          .then(() => recordSweep(lastGoodSnapshot))
-          .catch(() => {})
-      } else if (lastGoodSnapshot) {
-        // an empty sweep is not news while we still hold a good board
-        lastGoodSnapshot = {
-          ...lastGoodSnapshot,
-          stale: true,
-          lastError: 'sweep returned no setups',
-          lastAttemptAt: Date.now(),
+  const run = (async () => {
+    try {
+      const snap = await computeOpportunities()
+      const rows = Array.isArray(snap?.opportunities)
+        ? snap.opportunities
+        : Array.isArray(snap?.items)
+          ? snap.items
+          : null
+      if (rows) {
+        const prevVenues = countPopulatedVenues(lastGoodSnapshot)
+        const nextVenues = countPopulatedVenues(snap)
+        const degraded = prevVenues >= 12 && nextVenues < Math.floor(prevVenues * 0.65)
+        if (rows.length && !degraded) {
+          lastGoodSnapshot = { ...snap, builtAt: Date.now(), stale: false, restored: false, lastError: null }
+          lastSweepError = null
+          // Await persistence on Vercel so waitUntil() completes the KV write
+          // before the function container freezes.
+          const persistChain = persistBoard(lastGoodSnapshot, { force: !!opts.forcePersist })
+            .then(() => persistSnapshots(lastGoodSnapshot))
+            .then(() => recordSweep(lastGoodSnapshot))
+            .catch(() => {})
+          if (process.env.VERCEL || opts.forcePersist) {
+            await persistChain
+          }
+        } else if (lastGoodSnapshot) {
+          lastGoodSnapshot = {
+            ...lastGoodSnapshot,
+            stale: true,
+            lastError: degraded
+              ? `partial sweep (${nextVenues}/${prevVenues} venues) — kept last full board`
+              : 'sweep returned no setups',
+            lastAttemptAt: Date.now(),
+          }
+        } else {
+          lastGoodSnapshot = { ...snap, builtAt: Date.now(), stale: true, lastError: 'sweep returned no setups' }
         }
-      } else {
-        lastGoodSnapshot = { ...snap, builtAt: Date.now(), stale: true, lastError: 'sweep returned no setups' }
       }
+    } catch (err) {
+      lastSweepError = err?.message || String(err)
+      console.warn(`[perp] sweep failed (${Date.now() - started}ms): ${lastSweepError}`)
+      if (lastGoodSnapshot) {
+        lastGoodSnapshot = { ...lastGoodSnapshot, stale: true, lastError: lastSweepError, lastAttemptAt: Date.now() }
+      }
+    } finally {
+      sweeping = false
+      activeSweepPromise = null
     }
-  } catch (err) {
-    lastSweepError = err?.message || String(err)
-    console.warn(`[perp] sweep failed (${Date.now() - started}ms): ${lastSweepError}`)
-    if (lastGoodSnapshot) {
-      lastGoodSnapshot = { ...lastGoodSnapshot, stale: true, lastError: lastSweepError, lastAttemptAt: Date.now() }
-    }
-  } finally {
-    sweeping = false
-  }
+  })()
+  activeSweepPromise = run
+  return run
 }
 
 /** keep the snapshot warm without any request having to ask for it */
@@ -3160,13 +3244,7 @@ function startSweeper() {
   restoreBoard()
     .catch(() => {})
     .then(() => {
-      /**
-       * The restored board carries the books that were measured before the
-       * restart, and the warmer re-reads the rest the moment the process is up.
-       * Without this the first live sweep after a restart reads a cold cache and
-       * half the legs come back "no order book read", which demotes rows that
-       * were verified a minute earlier.
-       */
+      if (process.env.VERCEL) return
       try {
         const legs = (lastGoodSnapshot?.opportunities || []).flatMap((o) => o.legs || [])
         const seen = new Set()
@@ -3182,22 +3260,15 @@ function startSweeper() {
         /* warming is best effort */
       }
     })
-  // GRVT answers one ticker request per instrument (~20s). Starting it the moment
-  // the process is up means the first sweep finds it in the cache instead of
-  // waiting for it — the venue that needs the longest gets the earliest start.
-  feeds.prefetchAll?.()
-  feeds.venueFeed('grvt').catch(() => {})
-  /**
-   * TxFlow's 24h volume and Aster's open interest are one request per market, so
-   * they are filled in the background rather than inside a sweep. Kicking them
-   * off at boot means the first sweep that lands already has them, instead of the
-   * board showing "volume n/a" for half a minute after every restart.
-   */
-  feeds.warmPerInstrument?.()
-  // Vercel Functions freeze after the response. The first tick must start
-  // inside this isolate immediately so getSnapshot can wait on it.
-  tick()
-  setInterval(tick, 22 * 1000)
+  // On long-lived local Node, start venue prefetches, per-instrument warmers, and
+  // the 22s interval immediately. On Vercel, let getSnapshot() check the durable
+  // KV cache first so cold restores return in <100ms before triggering waitUntil().
+  if (!process.env.VERCEL) {
+    feeds.prefetchAll?.()
+    feeds.warmPerInstrument?.()
+    tick()
+    setInterval(tick, 22 * 1000)
+  }
   console.log('[perp] background sweeper started')
 }
 
@@ -3209,25 +3280,73 @@ async function getSnapshot(waitMs) {
   startSweeper()
   if (!lastGoodSnapshot) await restoreBoard()
   if (lastGoodSnapshot) {
-    // refresh in the background when the board is getting old
+    // refresh in the background when the board is getting old or just restored from KV
     const age = Date.now() - (lastGoodSnapshot.builtAt || 0)
-    if (age > 22 * 1000 && !sweeping) sweepOnce().catch(() => {})
+    if ((age > 22 * 1000 || lastGoodSnapshot.restored) && !sweeping) {
+      runInBackground(sweepOnce())
+    } else if (activeSweepPromise) {
+      runInBackground(activeSweepPromise)
+    }
     return lastGoodSnapshot
   }
-  if (!sweeping) sweepOnce().catch(() => {})
+  if (!sweeping) {
+    feeds.prefetchAll?.()
+    runInBackground(sweepOnce())
+  } else if (activeSweepPromise) {
+    runInBackground(activeSweepPromise)
+  }
   const leanNow = leanSnapshotFromFeeds()
-  if (leanNow && leanNow.universe.markets.length >= 8) return leanNow
-  // A restored board already returned. Cold isolates wait a beat for the
-  // fastest venues, then paint loading tabs — never a 50s blank screen.
-  const wait = waitMs ?? (process.env.VERCEL ? 1200 : 400)
+  const liveNow = countPopulatedVenues(leanNow)
+  if (liveNow >= 10) return leanNow
+  // A restored board already returned. Cold isolates wait briefly for the fast
+  // venues to answer, then paint live + loading tabs while waitUntil finishes the sweep.
+  const wait = waitMs ?? (process.env.VERCEL ? 2400 : 400)
   const deadline = Date.now() + wait
+  const softDeadline = Date.now() + Math.min(wait, 1200)
   while (Date.now() < deadline) {
     await sleep(80)
     if (lastGoodSnapshot) return lastGoodSnapshot
     const lean = leanSnapshotFromFeeds()
-    if (lean && lean.universe.markets.length >= 8) return lean
+    const populated = countPopulatedVenues(lean)
+    if (populated >= 12 || (populated >= 8 && Date.now() >= softDeadline)) return lean
   }
   return leanSnapshotFromFeeds()
+}
+
+/**
+ * Explicit full-sweep warmer for cron / manual warm-up (/api/perp/warm).
+ * Awaits a complete sweep + durable KV persistence before returning.
+ */
+async function warmSnapshot() {
+  const started = Date.now()
+  startSweeper()
+  await restoreBoard()
+  await sweepOnce({ forcePersist: true })
+  const snap = lastGoodSnapshot || leanSnapshotFromFeeds()
+  const venues = snap?.universe?.venues || []
+  return {
+    ok: true,
+    ms: Date.now() - started,
+    kvConfigured: kvStore.isConfigured(),
+    lastKvWrite,
+    warming: !!snap?.warming,
+    stale: !!snap?.stale,
+    lastError: snap?.lastError || null,
+    markets: (snap?.universe?.markets || []).length,
+    setups: (snap?.opportunities || []).length,
+    venuesLive: venues.filter((v) => v.status === 'live').length,
+    venuesPartial: venues.filter((v) => v.status === 'partial').length,
+    venuesLoading: venues.filter((v) => v.status === 'loading').length,
+    venuesNoFeed: venues.filter((v) => v.status === 'no-feed').length,
+    venues: venues.map((v) => ({
+      id: v.id,
+      status: v.status,
+      listedMarkets: v.listedMarkets || 0,
+      marketsWithFunding: v.marketsWithFunding || 0,
+      feedPending: !!v.feedPending,
+      feedError: v.feedError || null,
+    })),
+  }
 }
 
 function leanSnapshotFromFeeds() {
@@ -3235,21 +3354,58 @@ function leanSnapshotFromFeeds() {
     typeof feeds.peekAllFeeds === 'function'
       ? feeds.peekAllFeeds()
       : { byVenue: {}, markets: [], fetchedAt: Math.floor(Date.now() / 1000) }
-  const markets = peeked.markets || []
+  const rawMarkets = peeked.markets || []
   const byVenue = peeked.byVenue || {}
+  const now = peeked.fetchedAt || Math.floor(Date.now() / 1000)
+  const ctx = { hist: {}, registry: {}, leverage: {}, now }
+  // Normalize raw feed objects (which have `.venue` but not `.dex`, `.tradable`,
+  // `.hasPrice`, `.dexName`) so buildVenueRoster, /overview, and /markets all
+  // see real live market counts and rows even while the first sweep is pairing.
+  const markets = rawMarkets.map((fm) => (fm && fm.dex ? fm : marketFromFeed(fm, ctx)))
+  const keySeen = new Map()
+  for (const m of markets) {
+    const first = keySeen.get(m.key)
+    if (!first) {
+      keySeen.set(m.key, m)
+      continue
+    }
+    if ((m.vol24h || 0) > (first.vol24h || 0)) {
+      keySeen.set(m.key, m)
+      first.key = `${first.key}@${String(first.symbol || first.marketId || 'alt').toUpperCase()}`
+    } else {
+      m.key = `${m.key}@${String(m.symbol || m.marketId || 'alt').toUpperCase()}`
+    }
+  }
+  const byBase = {}
+  for (const m of markets) {
+    if (!byBase[m.base]) byBase[m.base] = []
+    byBase[m.base].push(m)
+  }
+  const multiDexBases = Object.keys(byBase).filter((b) => byBase[b].filter((m) => m.tradable).length > 1)
+  const tradable = markets.filter((m) => m.tradable || m.hasPrice)
+  const totals = {
+    markets: tradable.length,
+    oiUsd: tradable.reduce((a, m) => a + (m.oiUsd || 0), 0),
+    vol24h: tradable.reduce((a, m) => a + (m.vol24h || 0), 0),
+    pairBases: multiDexBases.length,
+    avgFundingApr: tradable.length
+      ? tradable.reduce((a, m) => a + (Number(m.fundingApr) || 0), 0) / tradable.length
+      : 0,
+    at: now,
+  }
   return {
     items: [],
     opportunities: [],
     universe: {
       markets,
-      byBase: {},
-      multiDexBases: [],
+      byBase,
+      multiDexBases,
       venues: buildVenueRoster(markets, byVenue, null, {}),
       feedStatus: byVenue,
-      snapshotAt: peeked.fetchedAt,
-      totals: { markets: markets.length, at: Date.now() },
+      snapshotAt: now,
+      totals,
     },
-    generatedAt: peeked.fetchedAt || Math.floor(Date.now() / 1000),
+    generatedAt: now,
     builtAt: Date.now(),
     stale: true,
     warming: true,
@@ -3602,6 +3758,7 @@ module.exports = {
   buildUniverse,
   getSnapshot,
   getSnapshotWithMeta,
+  warmSnapshot,
   restoreBoard,
   slipForSize,
   startSweeper,

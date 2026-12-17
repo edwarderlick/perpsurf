@@ -66,9 +66,9 @@ const num = (v) => {
  * with a minimum gap keeps every venue answering.
  */
 /** how long a sweep waits for any single venue before moving on */
-const VENUE_WAIT_MS = 6000
+const VENUE_WAIT_MS = 8500
 /** venues we know are slow get a longer leash (their data arrives next sweep) */
-const SLOW_VENUE_WAIT_MS = { grvt: 10_000 }
+const SLOW_VENUE_WAIT_MS = { grvt: 14_000, hertzflow: 16_000, txflow: 12_000 }
 const HOST_GAP_MS = 110
 /** hosts that rate-limit by request weight need a wider gap */
 const HOST_GAP_OVERRIDE = { 'api.hyperliquid.xyz': 150 }
@@ -901,7 +901,7 @@ async function fetchAster() {
   // for the markets that matter (the busiest ones): the venue card used to say
   // "open interest is not published", which was simply untrue. The first read
   // after a restart waits a moment for it; later sweeps find it cached.
-  await attachAsterOpenInterest(out, 3500)
+  await attachAsterOpenInterest(out, process.env.VERCEL ? 1200 : 3500)
   return out
 }
 
@@ -1276,12 +1276,26 @@ async function txflowTickers(ids, waitMs = 12_000) {
   return cached || txflowLastTickers || null
 }
 
+async function txflowCtxSnapshotRetry() {
+  try {
+    return await txflowCtxSnapshot(8000)
+  } catch {
+    await new Promise((r) => setTimeout(r, 250))
+    return txflowCtxSnapshot(8000)
+  }
+}
+
 async function fetchTxflow() {
-  const meta = await txflowMeta()
-  const [ctxs, tickers] = await Promise.all([
-    txflowCtxSnapshot().catch(() => null),
-    txflowTickers([...meta.keys()], 0),
+  // Run perpMeta and the WebSocket allAssetCtxs snapshot in parallel (~1.5s total)
+  // so TxFlow never misses the sweep window. On Vercel, skip firing 238 serial
+  // marketTicker REST calls during the feed fetch so rpc.txflow.com stays clear.
+  const [meta, ctxs] = await Promise.all([
+    txflowMeta(),
+    txflowCtxSnapshotRetry().catch(() => null),
   ])
+  const tickers = process.env.VERCEL
+    ? peekCache('txflow:tickers') || txflowLastTickers || null
+    : await txflowTickers([...meta.keys()], 0)
   if (!ctxs && !tickers) throw new Error('txflow: neither the WebSocket snapshot nor the ticker API answered')
   const out = []
   for (const [index, info] of meta) {
@@ -1376,7 +1390,9 @@ function htzMarkets() {
 /** on-chain values per market token: open interest, funding factor, borrow factors */
 function htzValues() {
   return cached('htz:values', 90_000, async () => {
-    // the SDK pulls in ethers; load it only when this venue is actually read
+    // Yield briefly before synchronously requiring @hertzflow/sdk-v2 (ethers)
+    // so cold-start HTTP responses (e.g. KV restore) flush before CPU-heavy require().
+    await new Promise((r) => setTimeout(r, process.env.VERCEL ? 250 : 20))
     const { HertzFlowSDK } = require('@hertzflow/sdk-v2')
     const sdk = new HertzFlowSDK({
       chainId: 56,
@@ -1527,20 +1543,47 @@ async function fetchRisex() {
 }
 
 // GRVT — instruments (list + per-market funding interval) then one ticker each.
+async function grvtPostRaw(url, body, timeoutMs = 8000, attempts = 3) {
+  let lastErr
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          'user-agent': 'PerpSurf/1.0',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`)
+      return await res.json()
+    } catch (err) {
+      lastErr = err
+      const msg = String(err?.message || '')
+      const transient =
+        /ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|closed|aborted|timeout|fetch failed|429|500|502|503|504/i.test(msg)
+      if (!transient) break
+      await new Promise((r) => setTimeout(r, 250 * Math.pow(2, i)))
+    }
+  }
+  throw lastErr
+}
+
 async function fetchGrvt() {
   const listRes = await cached('grvt:instruments', 10 * 60 * 1000, () =>
-    postJson('https://market-data.grvt.io/full/v1/all_instruments', { instrument_type: 'PERPETUAL' }, 20000)
+    grvtPostRaw('https://market-data.grvt.io/full/v1/all_instruments', { instrument_type: 'PERPETUAL' }, 15000, 3)
   )
   const instruments = (listRes?.result || []).filter((i) => String(i?.status).toUpperCase() === 'ACTIVE')
   if (!instruments.length) throw new Error('grvt instruments empty')
-  // 184 instruments, one ticker each. Every call retries, and whatever is still
-  // missing after the first pass gets one more pass — a burst of closed sockets
-  // must not cost the venue its whole board.
+  // 184 instruments, one ticker each. Bypass the serial host pacer so bounded
+  // concurrency (14) lands the whole GRVT board in ~5–6s instead of ~45s.
   const tick = async (i) => {
-    const res = await postRetry('https://market-data.grvt.io/full/v1/ticker', { instrument: i.instrument }, 10000, 3)
+    const res = await grvtPostRaw('https://market-data.grvt.io/full/v1/ticker', { instrument: i.instrument }, 7000, 3)
     return { i, t: res?.result }
   }
-  let tickers = await mapLimit(instruments, 10, async (i) => {
+  let tickers = await mapLimit(instruments, 14, async (i) => {
     try {
       return await tick(i)
     } catch {
@@ -1549,8 +1592,8 @@ async function fetchGrvt() {
   })
   const missed = tickers.filter((r) => !r?.t)
   if (missed.length) {
-    await new Promise((r) => setTimeout(r, 500))
-    const retried = await mapLimit(missed, 4, async (row) => {
+    await new Promise((r) => setTimeout(r, 350))
+    const retried = await mapLimit(missed, 6, async (row) => {
       try {
         return await tick(row.i)
       } catch {
@@ -1854,8 +1897,8 @@ async function venueFeed(id) {
       const value = previous
         ? { ...previous, stale: true, error: err.message, ms: Date.now() - started }
         : { id, ok: false, markets: [], error: err.message, ms: Date.now() - started, fetchedAt: Math.floor(Date.now() / 1000) }
-      // a failure is only trusted for a few seconds, so the next sweep retries
-      store.set(`feed:${id}`, { at: Date.now() - (ttl - 5000), value })
+      // a failure is only trusted briefly, so the next sweep retries quickly
+      store.set(`feed:${id}`, { at: Date.now() - (ttl - (previous ? 5000 : 2000)), value })
       return value
     } finally {
       inflight.delete(`feed:${id}`)
@@ -1903,9 +1946,10 @@ function seedLastGood(markets) {
   if (!Array.isArray(markets) || !markets.length) return
   const byDex = {}
   for (const m of markets) {
-    const id = m && m.dex
+    const id = (m && (m.dex || m.venue)) || null
     if (!id || !FETCHERS[id]) continue
-    ;(byDex[id] ||= []).push(m)
+    const normalized = m.venue ? m : { ...m, venue: id }
+    ;(byDex[id] ||= []).push(normalized)
   }
   for (const [id, list] of Object.entries(byDex)) {
     if (!list.length || lastGood.has(id)) continue
@@ -1920,8 +1964,13 @@ function seedLastGood(markets) {
       ms: 0,
     }
     lastGood.set(id, value)
-    store.set(`feed:${id}`, { at: Date.now() - 2000, value })
+    // mark immediately due for live refresh while keeping lastGood as fallback
+    store.set(`feed:${id}`, { at: 0, value })
   }
+}
+
+function lastGoodCount() {
+  return lastGood.size
 }
 
 /** whatever this isolate already has, for a first-paint universe */
@@ -1972,6 +2021,7 @@ module.exports = {
   prefetchAll,
   peekAllFeeds,
   seedLastGood,
+  lastGoodCount,
   bookKey,
   peekBook,
   allVenues,

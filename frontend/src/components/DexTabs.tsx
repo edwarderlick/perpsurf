@@ -100,13 +100,13 @@ export function DexTabs({
             venueId={v.id}
             label={v.name}
             sub={
-              v.status === 'live'
-                ? v.listedMarkets
-                  ? `${v.listedMarkets} mkts`
-                  : '…'
-                : v.status === 'loading' || v.feedPending
-                  ? 'loading'
-                  : STATUS_META[v.status]?.short
+              (v.status === 'live' || v.status === 'partial') && v.listedMarkets
+                ? `${v.listedMarkets} mkts`
+                : v.status === 'live'
+                  ? '…'
+                  : v.status === 'loading' || v.feedPending
+                    ? 'loading'
+                    : STATUS_META[v.status]?.short
             }
             color={venueTone(v.status)}
             status={v.status}
@@ -220,7 +220,7 @@ export function CoverageStrip({
   const [open, setOpen] = useState(false)
   const live = venues.filter((v) => v.status === 'live')
   const partial = venues.filter((v) => v.status === 'partial' || v.status === 'limited')
-  const loading = venues.filter((v) => v.status === 'loading' || v.feedPending)
+  const loading = venues.filter((v) => v.status === 'loading' || (v.feedPending && !(v.listedMarkets && v.listedMarkets > 0)))
   const none = venues.filter((v) => v.status === 'no-feed' && !v.feedPending)
   return (
     <Panel padding="px-4 py-3">
@@ -314,7 +314,7 @@ export function CoverageStrip({
                   })}
                 </div>
                 <div className="ps-tabular mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-white/60">
-                  {v.status === 'live' ? (
+                  {v.status === 'live' || (v.status === 'partial' && (v.marketsTotal ?? v.listedMarkets ?? 0) > 0) ? (
                     <>
                       <span title="the same list the markets table below shows">
                         <b className="text-white/80">{v.marketsTotal ?? v.listedMarkets ?? 0}</b> markets

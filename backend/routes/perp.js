@@ -53,7 +53,7 @@ try {
 }
 
 function startTelemetry() {
-  if (telemetryStarted) return
+  if (telemetryStarted || process.env.VERCEL) return
   telemetryStarted = true
   const cycle = async () => {
     try {
@@ -280,6 +280,26 @@ async function attachBookDepth(snap, rows, budgetMs = 6000) {
   })
   return out
 }
+
+// ----------------------------------------------------------------------- warm
+
+router.get('/warm', async (req, res) => {
+  try {
+    const secret = (process.env.CRON_SECRET || '').trim()
+    if (secret) {
+      const auth = String(req.headers.authorization || '')
+      const qs = String(req.query.secret || '')
+      if (auth !== `Bearer ${secret}` && qs !== secret) {
+        return res.status(401).json({ error: 'unauthorized' })
+      }
+    }
+    const summary = await engine.warmSnapshot()
+    res.json(summary)
+  } catch (err) {
+    console.error('[perp] warm failed', err)
+    res.status(500).json({ error: 'warm_failed', message: err.message })
+  }
+})
 
 // -------------------------------------------------------------------- overview
 

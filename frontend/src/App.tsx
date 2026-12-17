@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Calculator,
@@ -73,14 +73,14 @@ import {
 } from './lib/hooks'
 import { Ambient } from './components/Ambient'
 import { DexMatrix, UniverseHeat } from './components/DexMatrix'
-import { DetailDrawer } from './components/DetailDrawer'
+const DetailDrawer = lazy(() => import('./components/DetailDrawer').then((m) => ({ default: m.DetailDrawer })))
 import { SetupDrawer } from './components/SetupDrawer'
 import { DetectedPanel, LiquidationTape, LiveFeed } from './components/LiveFeed'
 import { FundingTable } from './components/FundingTable'
 import { SectionRail, type SectionId } from './components/SectionRail'
 import { OpportunityCard, type Opportunity } from './components/OpportunityCard'
 import { ShareBoundary, ShareSheet } from './components/ShareCard'
-import { Simulator } from './components/Simulator'
+const Simulator = lazy(() => import('./components/Simulator').then((m) => ({ default: m.Simulator })))
 import {
   CoverageStrip,
   DexTabs,
@@ -2409,14 +2409,16 @@ export default function App() {
         {/* --------------------------------------------------------------- body */}
         {detailKey ? (
           <div className="mt-4">
-            <DetailDrawer
-              detail={asset.data}
-              isLoading={asset.isLoading}
-              onClose={() => setFocusKey(null)}
-              onShare={() => setShareOpp(focusedOpp)}
-              onPickOpportunity={openOpportunity}
-              focusedOpp={focusedOpp}
-            />
+            <Suspense fallback={<Skeleton className="h-[420px] w-full rounded-3xl" />}>
+              <DetailDrawer
+                detail={asset.data}
+                isLoading={asset.isLoading}
+                onClose={() => setFocusKey(null)}
+                onShare={() => setShareOpp(focusedOpp)}
+                onPickOpportunity={openOpportunity}
+                focusedOpp={focusedOpp}
+              />
+            </Suspense>
           </div>
         ) : activeVenueObj && activeVenueObj.status === 'no-feed' && !activeVenueObj.feedPending ? (
           <div className="mt-4 space-y-4">
@@ -2826,12 +2828,14 @@ export default function App() {
                       onPick={openOpportunity}
                       focusDexes={activeDexes}
                     />
-                    <Simulator
-                      opp={focusedOpp}
-                      onOpenShare={() => setShareOpp(focusedOpp)}
-                      onRefresh={applyPendingSweep}
-                      boardAt={sweepAt}
-                    />
+                    <Suspense fallback={<Skeleton className="h-[360px] w-full rounded-3xl" />}>
+                      <Simulator
+                        opp={focusedOpp}
+                        onOpenShare={() => setShareOpp(focusedOpp)}
+                        onRefresh={applyPendingSweep}
+                        boardAt={sweepAt}
+                      />
+                    </Suspense>
                   </section>
 
                   <DexMatrix
@@ -2941,12 +2945,14 @@ export default function App() {
                     </div>
                   </Panel>
 
-                  <Simulator
+                  <Suspense fallback={<Skeleton className="h-[420px] w-full rounded-3xl" />}>
+                    <Simulator
                       opp={focusedOpp}
                       onOpenShare={() => setShareOpp(focusedOpp)}
                       onRefresh={applyPendingSweep}
                       boardAt={sweepAt}
                     />
+                  </Suspense>
                 </div>
               ) : null}
 
