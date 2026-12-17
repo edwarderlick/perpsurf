@@ -2827,7 +2827,11 @@ export default function App() {
 
                   <DexMatrix
                     markets={marketsItems}
-                    isLoading={markets.isLoading && !marketsItems.length}
+                    isLoading={
+                      !marketsItems.length &&
+                      !markets.isError &&
+                      (markets.isPending || markets.isFetching || !!markets.data?.warming)
+                    }
                     sort={marketSort}
                     onSortChange={setMarketSort}
                     onFocus={(key) => {
@@ -3095,7 +3099,11 @@ export default function App() {
                 <div className="space-y-4">
                   <DexMatrix
                     markets={marketsItems}
-                    isLoading={markets.isLoading && !marketsItems.length}
+                    isLoading={
+                      !marketsItems.length &&
+                      !markets.isError &&
+                      (markets.isPending || markets.isFetching || !!markets.data?.warming)
+                    }
                     sort="fundingApr"
                     onSortChange={setMarketSort}
                     onFocus={(key) => setFocusKey(key)}

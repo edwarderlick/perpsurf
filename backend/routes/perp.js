@@ -591,12 +591,11 @@ router.get('/markets', async (req, res) => {
       if (marketOrder.size > 24) marketOrder.delete(marketOrder.keys().next().value)
     }
     /**
-     * Real paging. `limit` is capped at 500 per page (a 792-market venue like
-     * Aster cannot come back in one response), and `offset` walks the list — it
-     * used to be ignored, so page two repeated page one and the tail of a large
-     * venue was unreachable.
+     * Real paging. `limit` is capped at 1000 per page so a 700+ market venue
+     * (Aster) and a 600+ one (variational) fit in one or two responses, and
+     * `offset` walks the rest — the all-venues matrix is ~2k rows.
      */
-    const limit = Math.min(Math.max(Number(req.query.limit) || 80, 1), 500)
+    const limit = Math.min(Math.max(Number(req.query.limit) || 80, 1), 1000)
     const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0))
     const page = list.slice(offset, offset + limit)
     res.json({

@@ -135,10 +135,14 @@ export function useAssetSearch(query: string) {
 const DEX_ALIASES: Record<string, string> = {
   entropy: 'io',
   hyperliquid: 'main',
+  hl: 'main',
   'trade.xyz': 'tradexyz',
   tradexyz: 'tradexyz',
   qfex: 'qfx',
   qfx: 'qfx',
+  'jupiter perps': 'jupiter',
+  'ondo perps': 'ondo',
+  'trade xyz': 'tradexyz',
 }
 
 export function canonicalDex(id: string): string {
@@ -166,6 +170,35 @@ export function marketsForVenue(data: any, venueId: string | null | undefined): 
   return []
 }
 
+/**
+ * Walk /perp/markets until hasMore is false. Aster lists 700+ markets and the
+ * all-venues matrix is ~2k rows — a single 400-row page left those boards
+ * looking empty or truncated. Every page is the live feed, concatenated.
+ */
+async function fetchMarketPages(params: Record<string, string | number | undefined>): Promise<any> {
+  const pageSize = 500
+  const acc: any[] = []
+  let offset = 0
+  let last: any = null
+  for (let i = 0; i < 8; i++) {
+    const data = await getJson<any>('perp/markets', { ...params, limit: pageSize, offset })
+    last = data
+    const items = Array.isArray(data?.items) ? data.items : []
+    if (data?.warming && !items.length && !acc.length) return data
+    acc.push(...items)
+    if (!data?.hasMore || !items.length) break
+    offset = Number(data.nextOffset ?? offset + items.length)
+    if (!Number.isFinite(offset) || offset <= 0) break
+  }
+  return {
+    ...last,
+    items: acc,
+    pageSize: acc.length,
+    hasMore: false,
+    nextOffset: null,
+  }
+}
+
 export function useMarkets(filters: { dexes: string[]; q: string; sort: string; minVol: number; enabled?: boolean }) {
   const params = useMemo(
     () => ({
@@ -173,13 +206,12 @@ export function useMarkets(filters: { dexes: string[]; q: string; sort: string; 
       q: filters.q,
       sort: filters.sort,
       minVol: filters.minVol || undefined,
-      limit: 400,
     }),
     [filters]
   )
   return useQuery({
     queryKey: ['perp', 'markets', params],
-    queryFn: () => getJson<any>('perp/markets', params as any),
+    queryFn: () => fetchMarketPages(params as any),
     refetchInterval: (query: any) => (query?.state?.data?.warming ? 2500 : 45_000),
     staleTime: 20_000,
     retry: 4,
@@ -194,8 +226,10 @@ export function useFeed() {
   return useQuery({
     queryKey: ['perp', 'feed'],
     queryFn: () => getJson<any>('perp/feed', { limit: 40 }),
-    refetchInterval: 25_000,
+    refetchInterval: (query: any) => (query?.state?.data?.warming ? 2500 : 25_000),
     staleTime: 12_000,
+    retry: 4,
+    retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
     placeholderData: (prev: any) => prev,
   })
 }
@@ -214,8 +248,10 @@ export function useLiquidations(symbol: string) {
   return useQuery({
     queryKey: ['perp', 'liquidations', symbol],
     queryFn: () => getJson<any>('perp/liquidations', { symbol }),
-    refetchInterval: 60_000,
+    refetchInterval: (query: any) => (query?.state?.data?.warming ? 2500 : 60_000),
     staleTime: 30_000,
+    retry: 4,
+    retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
     placeholderData: (prev: any) => prev,
   })
 }
@@ -237,8 +273,10 @@ export function useCrossVenue(params: { q?: string; minNet?: number; limit?: num
   return useQuery({
     queryKey: ['perp', 'crossvenue', search],
     queryFn: () => getJson<any>('perp/crossvenue', search as any),
-    refetchInterval: 25_000,
+    refetchInterval: (query: any) => (query?.state?.data?.warming ? 2500 : 25_000),
     staleTime: 12_000,
+    retry: 4,
+    retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
     placeholderData: (prev: any) => prev,
   })
 }
