@@ -1,0 +1,9 @@
+{
+  "framework": null,
+  "installCommand": "npm ci --prefix frontend",
+  "buildCommand": "npm run build:client --prefix frontend",
+  "outputDirectory": "frontend/dist/client",
+  "rewrites": [
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
+  ]
+}

@@ -1,0 +1,327 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { api } from './api'
+
+// ------------------------------------------------------------------ fetching
+
+async function getJson<T>(path: string, params?: Record<string, string | number | undefined>): Promise<T> {
+  const search = new URLSearchParams()
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v !== undefined && v !== null && `${v}`.length > 0) search.set(k, String(v))
+  }
+  const url = `${api(path)}${search.toString() ? `?${search.toString()}` : ''}`
+  let res: Response
+  try {
+    res = await fetch(url, { headers: { accept: 'application/json' } })
+  } catch (err) {
+    // connection closed / proxy reset — surfaced so react-query backs off and
+    // retries, while the UI keeps the board it already has
+    throw new Error(`network: ${(err as Error)?.message || 'failed'}`)
+  }
+  if (!res.ok) throw new Error(`http ${res.status}`)
+  try {
+    return (await res.json()) as T
+  } catch {
+    // a 200 with a truncated body (proxy cut the connection mid-stream) must not
+    // be mistaken for an empty board
+    throw new Error('malformed response')
+  }
+}
+
+export function useOverview() {
+  return useQuery({
+    queryKey: ['perp', 'overview'],
+    queryFn: () => getJson<any>('perp/overview'),
+    refetchInterval: 30_000,
+    staleTime: 15_000,
+    placeholderData: (prev: any) => prev,
+  })
+}
+
+export type OppFilters = {
+  kind: string[]
+  dexes: string[]
+  q: string
+  minApy: number
+  maxRisk: string | null
+  sort: string
+  /** fetch the whole pool (including unverified / unprofitable) so the browser
+   *  can gate and count it itself — one array, one moment, no mixed refreshes */
+  fullPool?: boolean
+}
+
+/**
+ * One setup by key, from the sweep the server is holding — used by shared links
+ * (?setup=...) so a link to a setup that is not on the ranked board still lands
+ * on that setup, with its reasons, instead of a silent default board.
+ */
+export function useSetupLookup(key: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['perp', 'setup', key],
+    queryFn: () => getJson<any>('perp/setup', { key } as any),
+    enabled: !!key && enabled,
+    staleTime: 10_000,
+    retry: 3,
+    retryDelay: (attempt: number) => Math.min(1000 * 2 ** attempt, 8000),
+  })
+}
+
+export function useOpportunities(filters: OppFilters) {
+  const params = useMemo(
+    () => ({
+      kind: filters.kind.join(','),
+      dexes: filters.dexes.join(','),
+      q: filters.q,
+      minApy: filters.minApy > 0 ? filters.minApy : undefined,
+      maxRisk: filters.maxRisk || undefined,
+      sort: filters.sort,
+      limit: filters.fullPool ? 400 : 120,
+      showUnverified: filters.fullPool ? 1 : undefined,
+      showUnprofitable: filters.fullPool ? 1 : undefined,
+      // the browser splits hedged / unhedged itself, so it needs the whole sweep
+      hedgedOnly: filters.fullPool ? 0 : undefined,
+    }),
+    [filters]
+  )
+  return useQuery({
+    queryKey: ['perp', 'opportunities', params],
+    queryFn: () => getJson<any>('perp/opportunities', params as any),
+    // while the engine is still building its first sweep, ask again quickly —
+    // a warming payload is a signal to retry, not a board with nothing on it
+    refetchInterval: (query: any) => (query?.state?.data?.warming ? 2500 : 25_000),
+    staleTime: 8_000,
+    placeholderData: (prev: any) => prev,
+    retry: 4,
+    retryDelay: (attempt: number) => Math.min(1200 * 2 ** attempt, 12_000),
+  })
+}
+
+/**
+ * The fallback for a search that matches no setup: find the asset itself.
+ *
+ * A pasted trade plan is not a search — a long or multi-line query is skipped
+ * entirely rather than shipped to the market endpoint.
+ */
+export function isSearchableQuery(query: string): boolean {
+  const q = (query || '').trim()
+  if (!q) return false
+  if (q.length > 40) return false
+  if (/[\n\r\t]/.test(q)) return false
+  if (q.split(/\s+/).length > 4) return false
+  return true
+}
+
+/** waits for the typing to stop — one request per search, not one per key */
+export function useDebounced<T>(value: T, delayMs = 400): T {
+  const [debounced, setDebounced] = useState(value)
+  useEffect(() => {
+    const id = setTimeout(() => setDebounced(value), delayMs)
+    return () => clearTimeout(id)
+  }, [value, delayMs])
+  return debounced
+}
+
+export function useAssetSearch(query: string) {
+  return useQuery({
+    queryKey: ['perp', 'asset-search', query],
+    enabled: isSearchableQuery(query),
+    queryFn: () => getJson<any>('perp/markets', { q: query.trim(), limit: 60, sort: 'vol24h' } as any),
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+  })
+}
+
+export function useMarkets(filters: { dexes: string[]; q: string; sort: string; minVol: number; enabled?: boolean }) {
+  const params = useMemo(
+    () => ({
+      dexes: filters.dexes.join(','),
+      q: filters.q,
+      sort: filters.sort,
+      minVol: filters.minVol || undefined,
+      limit: 400,
+    }),
+    [filters]
+  )
+  return useQuery({
+    queryKey: ['perp', 'markets', params],
+    queryFn: () => getJson<any>('perp/markets', params as any),
+    refetchInterval: 45_000,
+    staleTime: 20_000,
+    placeholderData: (prev: any) => prev,
+    // a venue tab that is not open has nothing to fetch
+    enabled: filters.enabled !== false,
+  })
+}
+
+export function useFeed() {
+  return useQuery({
+    queryKey: ['perp', 'feed'],
+    queryFn: () => getJson<any>('perp/feed', { limit: 40 }),
+    refetchInterval: 25_000,
+    staleTime: 12_000,
+    placeholderData: (prev: any) => prev,
+  })
+}
+
+export function useAsset(key: string | null) {
+  return useQuery({
+    queryKey: ['perp', 'asset', key],
+    queryFn: () => getJson<any>('perp/asset', { key: key as string }),
+    enabled: !!key,
+    refetchInterval: 20_000,
+    staleTime: 10_000,
+  })
+}
+
+export function useLiquidations(symbol: string) {
+  return useQuery({
+    queryKey: ['perp', 'liquidations', symbol],
+    queryFn: () => getJson<any>('perp/liquidations', { symbol }),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+    placeholderData: (prev: any) => prev,
+  })
+}
+
+export function useTicks(dex: string | undefined, base: string | undefined) {
+  return useQuery({
+    queryKey: ['perp', 'ticks', dex, base],
+    queryFn: () => getJson<any>('perp/ticks', { dex, base, limit: 300 }),
+    enabled: !!base,
+    refetchInterval: 60_000,
+  })
+}
+
+export function useCrossVenue(params: { q?: string; minNet?: number; limit?: number } = {}) {
+  const search = useMemo(
+    () => ({ q: params.q || undefined, minNet: params.minNet || undefined, limit: params.limit || 80 }),
+    [params.q, params.minNet, params.limit]
+  )
+  return useQuery({
+    queryKey: ['perp', 'crossvenue', search],
+    queryFn: () => getJson<any>('perp/crossvenue', search as any),
+    refetchInterval: 25_000,
+    staleTime: 12_000,
+    placeholderData: (prev: any) => prev,
+  })
+}
+
+export function usePins() {
+  const qc = useQueryClient()
+  const query = useQuery({
+    queryKey: ['perp', 'pins'],
+    queryFn: () => getJson<any>('perp/pins'),
+    refetchInterval: 60_000,
+  })
+  const toggle = useCallback(
+    async (payload: { kind: string; ref: string; label: string; sub?: string }) => {
+      const res = await fetch(api('perp/pins'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) throw new Error(`pin ${res.status}`)
+      qc.invalidateQueries({ queryKey: ['perp', 'pins'] })
+    },
+    [qc]
+  )
+  const pinnedRefs = useMemo(
+    () => new Set<string>((query.data?.items || []).map((p: any) => p.ref)),
+    [query.data]
+  )
+  return { ...query, toggle, pinnedRefs }
+}
+
+export async function postSimulate(body: any) {
+  const res = await fetch(api('perp/simulate'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw new Error(`simulate ${res.status}`)
+  return res.json()
+}
+
+export function useSimulation(payload: any | null) {
+  return useQuery({
+    queryKey: ['perp', 'simulate', payload],
+    queryFn: () => postSimulate(payload),
+    enabled: !!payload?.oppKey,
+    staleTime: 10_000,
+  })
+}
+
+// ------------------------------------------------------------- interactions
+
+/** Tween a number toward a live value so updates feel continuous. */
+export function useCountUp(value: number, duration = 650): number {
+  const [display, setDisplay] = useState(value)
+  const fromRef = useRef(value)
+  const startRef = useRef(0)
+  const rafRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    if (!isFinite(value)) return
+    if (value === display) return
+    fromRef.current = display
+    startRef.current = performance.now()
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - startRef.current) / duration)
+      const eased = 1 - Math.pow(1 - t, 3)
+      setDisplay(fromRef.current + (value - fromRef.current) * eased)
+      if (t < 1) rafRef.current = requestAnimationFrame(tick)
+    }
+    rafRef.current = requestAnimationFrame(tick)
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, duration])
+
+  return display
+}
+
+/** Soft 3D tilt that follows the pointer. */
+export function useTilt(strength = 9) {
+  const ref = useRef<HTMLDivElement | null>(null)
+
+  const onMove = useCallback(
+    (e: React.MouseEvent) => {
+      const el = ref.current
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      const px = (e.clientX - rect.left) / rect.width - 0.5
+      const py = (e.clientY - rect.top) / rect.height - 0.5
+      el.style.transform = `perspective(1200px) rotateY(${px * strength}deg) rotateX(${-py * strength}deg) translateZ(6px)`
+      el.style.setProperty('--mx', `${(px + 0.5) * 100}%`)
+      el.style.setProperty('--my', `${(py + 0.5) * 100}%`)
+    },
+    [strength]
+  )
+
+  const onLeave = useCallback(() => {
+    const el = ref.current
+    if (!el) return
+    el.style.transform = 'perspective(1200px) rotateY(0deg) rotateX(0deg) translateZ(0)'
+  }, [])
+
+  return { ref, onMouseMove: onMove, onMouseLeave: onLeave }
+}
+
+export function useNow(intervalMs = 1000): Date {
+  const [now, setNow] = useState(() => new Date())
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), intervalMs)
+    return () => clearInterval(id)
+  }, [intervalMs])
+  return now
+}
+
+export function useMounted(delay = 60): boolean {
+  const [on, setOn] = useState(false)
+  useEffect(() => {
+    const id = setTimeout(() => setOn(true), delay)
+    return () => clearTimeout(id)
+  }, [delay])
+  return on
+}

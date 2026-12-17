@@ -1,0 +1,39 @@
+# secrets — never commit these
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# dependencies and build
+node_modules/
+dist/
+.vite/
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# local sqlite tape (pins, ticks, new log, board cache)
+backend/data/*.sqlite
+backend/data/*.sqlite-wal
+backend/data/*.sqlite-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# studio scratch, exports, internal prompts
+uploads/
+outputs/
+.vulcan/
+.ps-verify/
+.ps-verify-tmp/
+**/.ps-verify/
+**/.ps-verify-tmp/
+*.tar.gz
+*.zip
+
+# agent / editor
+.grok/
+.cursor/
+.vscode/
+*.swp

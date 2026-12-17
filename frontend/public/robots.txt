@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+
+# PerpSurf reads public exchange endpoints only; nothing here is user-specific.
+
+Sitemap: https://perpsurf-project-overview-9a53d9.surf.computer/sitemap.xml

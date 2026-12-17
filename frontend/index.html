@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title data-perpsurf="1">PerpSurf — perpetual DEX command center</title>
+    <meta
+      name="description"
+      content="Live funding, book depth and cross-venue carry across 18 perpetual DEXes — every setup ranked by net edge per day after fees and slippage, and nothing ranked without a measured order book."
+    />
+    <meta name="theme-color" content="#0B0E13" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <link rel="manifest" href="./manifest.json" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="PerpSurf" />
+    <meta property="og:title" content="PerpSurf — perpetual DEX command center" />
+    <meta
+      property="og:description"
+      content="Live funding, book depth and cross-venue carry across 18 perpetual DEXes, ranked by net edge per day after fees and slippage."
+    />
+    <meta property="og:image" content="%OG_IMAGE%" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="PerpSurf — perpetual DEX command center" />
+    %CANONICAL%
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="PerpSurf — perpetual DEX command center" />
+    <meta
+      name="twitter:description"
+      content="Cross-venue funding carry across 18 perpetual DEXes, ranked by net edge per day after fees and slippage."
+    />
+    <meta name="twitter:image" content="%OG_IMAGE%" />
+    <script>
+      document.documentElement.classList.add('dark');
+    </script>
+  </head>
+  <body>
+    <style>
+      /* The page is dark before a single byte of app CSS arrives — a white flash
+         on a trading board reads as a broken deploy. */
+      html,body{margin:0;background:#0B0E13;color:rgba(255,255,255,.85);
+        font-family:"Banana Grotesk","Cabinet Grotesk",Archivo,Helvetica,sans-serif}
+      #boot-shell{position:fixed;inset:0;z-index:5;background:#0B0E13;padding:18px 16px;box-sizing:border-box}
+      #boot-shell .b{border-radius:8px;background:rgba(255,255,255,.06)}
+      #boot-shell .r{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));margin-top:12px}
+      #boot-shell .c{border-radius:12px;background:rgba(255,255,255,.045);padding:14px;box-sizing:border-box}
+      #boot-shell .cap{margin-top:16px;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:rgba(255,255,255,.45)}
+    </style>
+    <div id="boot-shell" aria-hidden="true">
+      <div class="b" style="width:150px;height:20px;background:rgba(255,255,255,.14);margin-bottom:18px"></div>
+      <div class="b" style="width:100%;height:44px;background:rgba(255,255,255,.05)"></div>
+      <div class="r">
+        <div class="c"><div class="b" style="width:60%;height:14px;background:rgba(255,255,255,.1);margin-bottom:10px"></div><div class="b" style="width:85%;height:10px;margin-bottom:7px"></div><div class="b" style="width:40%;height:10px"></div></div>
+        <div class="c"><div class="b" style="width:55%;height:14px;background:rgba(255,255,255,.1);margin-bottom:10px"></div><div class="b" style="width:80%;height:10px;margin-bottom:7px"></div><div class="b" style="width:45%;height:10px"></div></div>
+        <div class="c"><div class="b" style="width:65%;height:14px;background:rgba(255,255,255,.1);margin-bottom:10px"></div><div class="b" style="width:75%;height:10px;margin-bottom:7px"></div><div class="b" style="width:35%;height:10px"></div></div>
+      </div>
+      <div class="cap">PerpSurf · scanning every venue…</div>
+    </div>
+    <div id="root"><!--ssr-outlet--></div>
+    <script type="module" src="./src/entry-client.tsx"></script>
+    <script>
+      // Fallback: if React fails to render (e.g. Vite dep stubs during cold
+      // start), auto-reload until deps are ready.  This fires OUTSIDE React
+      // so it works even when React itself is null/undefined.
+      (function(){
+        var K='__boot_reload', W=30000, M=8;
+        function st(){try{return JSON.parse(sessionStorage.getItem(K))||{c:0,t:0}}catch(e){return{c:0,t:0}}}
+        setTimeout(function(){
+          if(window.__reactOk)return;
+          var s=st(),c=(Date.now()-s.t>W)?0:s.c;
+          if(c<M){sessionStorage.setItem(K,JSON.stringify({c:c+1,t:Date.now()}));location.reload()}
+        },3000);
+      })();
+    </script>
+  </body>
+</html>
