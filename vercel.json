@@ -1,9 +1,25 @@
 {
-  "framework": null,
-  "installCommand": "npm ci --prefix frontend",
-  "buildCommand": "npm run build:client --prefix frontend",
-  "outputDirectory": "frontend/dist/client",
+  "services": {
+    "frontend": {
+      "root": "frontend/",
+      "framework": "vite",
+      "installCommand": "npm ci",
+      "buildCommand": "BASE_PATH=/ BACKEND_PORT=3001 npx vite build --outDir dist/client",
+      "outputDirectory": "dist/client",
+      "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+    },
+    "backend": {
+      "root": "backend/",
+      "framework": "express",
+      "entrypoint": "app.js",
+      "installCommand": "npm ci",
+      "functions": {
+        "app.js": { "maxDuration": 60, "memory": 1024 }
+      }
+    }
+  },
   "rewrites": [
-    { "source": "/((?!api/).*)", "destination": "/index.html" }
+    { "source": "/api/(.*)", "destination": { "service": "backend" } },
+    { "source": "/(.*)", "destination": { "service": "frontend" } }
   ]
 }

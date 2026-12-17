@@ -100,13 +100,21 @@ Open [http://localhost:5173](http://localhost:5173). Vite proxies `/api` to the 
 
 The site is [https://perpsurf.online/](https://perpsurf.online/). Point that domain at Vercel after you import this repo.
 
-1. Import [edwarderlick/perpsurf](https://github.com/edwarderlick/perpsurf) into Vercel.
-2. This repo’s `vercel.json` builds the Vite client (`frontend/dist/client`) and SPA-rewrites everything except `/api/*`.
-3. Run the **Express backend** on a Node 22 host (the sweeper is a long-lived process). Set `SURF_API_KEY` there only.
-4. In Vercel, rewrite `/api/:path*` to that backend so the UI and the API share `https://perpsurf.online/`.
-5. Add `perpsurf.online` as the custom domain. Do not treat the `*.vercel.app` URL as canonical.
+`vercel.json` declares two **Services** on one domain: Vite at `/`, Express at `/api`.
 
-Frontend build command is already `npm run build:client --prefix frontend`. Optional Vercel env: `BASE_PATH=/`, `BACKEND_PORT=3001`. Never `SURF_API_KEY` on the static app.
+1. Import [edwarderlick/perpsurf](https://github.com/edwarderlick/perpsurf) as **one project**, Application Preset **Services**, root `./`.
+2. **Before the first deploy**, add env vars (Production + Preview):
+
+   | Name | Value |
+   | --- | --- |
+   | `SURF_API_KEY` | from the Surf API Developer Console (never `VITE_`) |
+   | `BACKEND_PORT` | `3001` |
+   | `BASE_PATH` | `/` |
+   | `PORT` | `3001` |
+
+3. Deploy. Then in Vercel → Domains, add `perpsurf.online`. Use that URL, not `*.vercel.app`.
+
+The API key lives only in the Vercel dashboard. It is gitignored locally and must never be committed.
 
 ---
 
