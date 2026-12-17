@@ -146,8 +146,10 @@ async function jsonRetry(url, attempts = 3, timeoutMs = 15000) {
       return await json(url, {}, timeoutMs)
     } catch (err) {
       lastErr = err
-      if (!/429|503|502/i.test(err.message)) break
-      await new Promise((r) => setTimeout(r, 1500 * (i + 1)))
+      const msg = String(err?.message || '')
+      if (!/429|500|502|503|504|ECONNRESET|socket hang up|fetch failed|aborted|timeout/i.test(msg)) break
+      const delay = /429/i.test(msg) ? 1200 * (i + 1) : 450 * (i + 1)
+      await new Promise((r) => setTimeout(r, delay))
     }
   }
   throw lastErr
@@ -756,7 +758,7 @@ async function fetchQfex() {
 }
 
 async function fetchArcus() {
-  const res = await json('https://api.arcus.xyz/v1/markets', {}, 15000)
+  const res = await jsonRetry('https://api.arcus.xyz/v1/markets', 3, 15000)
   const rows = res?.markets || []
   const out = []
   for (const r of rows) {
@@ -785,7 +787,7 @@ async function fetchArcus() {
 }
 
 async function fetchBulk() {
-  const info = await json('https://mainnet-api1.bulk.trade/api/v1/exchangeInfo', {}, 8000)
+  const info = await jsonRetry('https://mainnet-api1.bulk.trade/api/v1/exchangeInfo', 3, 8000)
   const symbols = (Array.isArray(info) ? info : []).filter((s) => String(s?.status).toUpperCase() === 'TRADING')
   // ticker is per-symbol and the shared host queue is serial — 85 paced calls
   // miss the sweep every time. Parallel unpaced reads land a live board in ~1s.
@@ -831,8 +833,8 @@ async function fetchBulk() {
 
 async function fetchLighter() {
   const [books, frs] = await Promise.all([
-    json('https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails', {}, 20000),
-    json('https://mainnet.zklighter.elliot.ai/api/v1/funding-rates', {}, 15000),
+    jsonRetry('https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails', 3, 20000),
+    jsonRetry('https://mainnet.zklighter.elliot.ai/api/v1/funding-rates', 3, 15000),
   ])
   const rateByMarket = new Map()
   for (const f of frs?.funding_rates || []) {
@@ -871,8 +873,8 @@ async function fetchLighter() {
 
 async function fetchAster() {
   const [premium, tickers] = await Promise.all([
-    json('https://fapi.asterdex.com/fapi/v1/premiumIndex', {}, 20000),
-    json('https://fapi.asterdex.com/fapi/v1/ticker/24hr', {}, 20000).catch(() => []),
+    jsonRetry('https://fapi.asterdex.com/fapi/v1/premiumIndex', 3, 20000),
+    jsonRetry('https://fapi.asterdex.com/fapi/v1/ticker/24hr', 2, 20000).catch(() => []),
   ])
   const tickBySymbol = new Map()
   for (const t of Array.isArray(tickers) ? tickers : []) tickBySymbol.set(String(t?.symbol), t)
@@ -1063,7 +1065,7 @@ async function fetchVariational() {
  * mark, oracle, mid, open interest in base units and 24h volume in one call.
  */
 async function fetchPacifica() {
-  const res = await json('https://api.pacifica.fi/api/v1/info/prices', {}, 15000)
+  const res = await jsonRetry('https://api.pacifica.fi/api/v1/info/prices', 3, 15000)
   const rows = res?.data || []
   if (!rows.length) throw new Error('pacifica returned no prices')
   const out = []
@@ -1095,7 +1097,7 @@ async function fetchPacifica() {
  * fraction per hour, mark, index, open interest in base units and 24h turnover.
  */
 async function fetchPopdex() {
-  const res = await json('https://api.popdex.xyz/api/v1/public/market/tickers?category=Futures', {}, 15000)
+  const res = await jsonRetry('https://api.popdex.xyz/api/v1/public/market/tickers?category=Futures', 3, 15000)
   const rows = res?.data || []
   if (!rows.length) throw new Error('popdex returned no tickers')
   const out = []
@@ -1374,7 +1376,7 @@ function htzScaled(raw, scale = HTZ_SCALE) {
 /** the four live perp markets (crypto + commodities; credit and paused ones excluded) */
 function htzMarkets() {
   return cached('htz:markets', 10 * 60 * 1000, async () => {
-    const res = await json(`${HTZ_STATS}/bsc/markets`, {}, 20000)
+    const res = await jsonRetry(`${HTZ_STATS}/bsc/markets`, 3, 20000)
     const rows = res?.data?.markets || []
     const live = rows.filter(
       (m) =>
@@ -1647,8 +1649,8 @@ const JUPITER_MINTS = [
 async function fetchJupiter() {
   const rows = await mapLimit(JUPITER_MINTS, 3, async (m) => {
     const [stats, pool] = await Promise.all([
-      json(`https://perps-api.jup.ag/v1/market-stats?mint=${m.mint}`, {}, 12000),
-      json(`https://perps-api.jup.ag/v1/pool-info?mint=${m.mint}`, {}, 12000).catch(() => null),
+      jsonRetry(`https://perps-api.jup.ag/v1/market-stats?mint=${m.mint}`, 3, 12000),
+      jsonRetry(`https://perps-api.jup.ag/v1/pool-info?mint=${m.mint}`, 2, 12000).catch(() => null),
     ])
     return { m, stats, pool }
   })
@@ -1712,8 +1714,8 @@ async function fetchOndo() {
 // n1 — live market snapshots joined to the market-id → symbol map.
 async function fetchN1() {
   const [info, live] = await Promise.all([
-    cached('n1:info', 10 * 60 * 1000, () => json('https://zo-mainnet.n1.xyz/info', {}, 15000)),
-    json('https://zo-mainnet.n1.xyz/markets/live', {}, 15000),
+    cached('n1:info', 10 * 60 * 1000, () => jsonRetry('https://zo-mainnet.n1.xyz/info', 3, 15000)),
+    jsonRetry('https://zo-mainnet.n1.xyz/markets/live', 3, 15000),
   ])
   const symbols = {}
   for (const m of info?.markets || []) symbols[m.marketId] = m.symbol

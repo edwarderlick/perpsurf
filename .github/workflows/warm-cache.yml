@@ -1,0 +1,26 @@
+name: Keep PerpSurf Cache Warm
+
+on:
+  schedule:
+    # Refresh Upstash Redis board cache every 5 minutes so cold visits stay instant
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: warm-perpsurf-cache
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Warm /api/perp/warm
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -n "$CRON_SECRET" ]; then
+            curl -fsS --max-time 55 -H "Authorization: Bearer $CRON_SECRET" "https://perpsurf.vercel.app/api/perp/warm"
+          else
+            curl -fsS --max-time 55 "https://perpsurf.vercel.app/api/perp/warm"
+          fi
